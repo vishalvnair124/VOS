@@ -1,0 +1,13 @@
+class ProtectedMethod {
+    public ProtectedMethod() {
+    }
+
+    protected int hidden() {
+        return 1;
+    }
+}
+
+int main() {
+    var ProtectedMethod value = new ProtectedMethod();
+    return value.hidden();
+}

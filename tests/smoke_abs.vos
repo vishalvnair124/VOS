@@ -1,0 +1,5 @@
+int main() {
+    var int neg = -15;
+    var int absolute = |neg|;
+    return absolute;
+}

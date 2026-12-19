@@ -1,0 +1,13 @@
+class PrivateMethod {
+    public PrivateMethod() {
+    }
+
+    int hidden() {
+        return 1;
+    }
+}
+
+int main() {
+    var PrivateMethod value = new PrivateMethod();
+    return value.hidden();
+}

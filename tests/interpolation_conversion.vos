@@ -1,0 +1,22 @@
+int main() {
+    var int value = int("42");
+    var double approximate = double(value);
+    var int restored = int(approximate);
+    var bool active = bool(restored);
+    var bool empty = bool(double(0));
+    var string label = "ready";
+    var u8 truncated = u8(258);
+    var u64 wide = 0x8000000000000000;
+    var double wide_double = double(wide);
+    var u64 wide_restored = u64(wide_double);
+
+    print("a: ${restored}, active: ${active}, empty: ${empty}\n");
+    print("sum expression: ${restored + 1}\n");
+    print("explicit string conversion: ");
+    print(string(restored));
+    print("\nstring value: ${label}\n");
+    if (truncated != 2 || wide_restored != wide) {
+        return 1;
+    }
+    return restored;
+}

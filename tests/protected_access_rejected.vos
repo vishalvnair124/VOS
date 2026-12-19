@@ -1,0 +1,12 @@
+class ProtectedExample {
+    protected var int value;
+
+    public ProtectedExample() {
+        this.value = 1;
+    }
+}
+
+int main() {
+    var ProtectedExample example = new ProtectedExample();
+    return example.value;
+}

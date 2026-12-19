@@ -1,0 +1,47 @@
+class Counter {
+    var int value;
+
+    public Counter(var int start = 0) {
+        this.value = start;
+    }
+
+    public void add(var int amount = 1) {
+        this.value += amount;
+    }
+
+    public int get() {
+        return this.value;
+    }
+
+    ~Counter() {
+        print("counter dtor\n");
+    }
+}
+
+int main() {
+    var Counter counter = new Counter(3);
+    counter.add(4);
+    if (counter.get() != 7) {
+        return 1;
+    }
+
+    var Counter items = new Counter[2]();
+    items[0].add(5);
+    items[1].add(9);
+    items.resize(3);
+    if (items[0].get() != 5 || items[1].get() != 9 || items[2].get() != 0) {
+        return 2;
+    }
+
+    items.resize(1);
+    if (items[0].get() != 5) {
+        return 3;
+    }
+    items.resize(2);
+    if (items[1].get() != 0) {
+        return 4;
+    }
+
+    print("class and object arrays pass\n");
+    return 42;
+}

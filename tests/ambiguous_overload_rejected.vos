@@ -1,0 +1,11 @@
+int choose(var int value = 1) {
+    return 1;
+}
+
+int choose(var double value = 1.0) {
+    return 2;
+}
+
+int main() {
+    return choose();
+}

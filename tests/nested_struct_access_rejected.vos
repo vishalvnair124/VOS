@@ -1,0 +1,15 @@
+class NestedRecord {
+    public struct Details {
+        var int hidden;
+    }
+
+    public var Details details;
+
+    public NestedRecord() {
+    }
+}
+
+int main() {
+    var NestedRecord value = new NestedRecord();
+    return value.details.hidden;
+}

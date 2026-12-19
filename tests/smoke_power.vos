@@ -1,0 +1,4 @@
+int main() {
+    var int powered = 2 ^ 3;
+    return powered;
+}

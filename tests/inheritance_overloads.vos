@@ -1,0 +1,152 @@
+class Base {
+    private var int secret;
+    protected var int inheritedValue;
+
+    public Base(var int initial = 2) {
+        this.secret = initial;
+        this.inheritedValue = initial;
+    }
+
+    private int privateHelper() {
+        return this.secret;
+    }
+
+    public int readSecret() {
+        return this.privateHelper();
+    }
+
+    protected int protectedHelper() {
+        return this.inheritedValue;
+    }
+
+    public int speak() {
+        return 10;
+    }
+
+    public int choose(var int value) {
+        return 1;
+    }
+
+    public int choose(var double value) {
+        return 2;
+    }
+
+    public int weight(var int left, var int right = 3) {
+        return left + right;
+    }
+
+    ~Base() {
+        print("base dtor\n");
+    }
+}
+
+class Derived extends Base {
+    public struct Pair {
+        public var int left;
+        public var int right;
+    }
+
+    public var Pair pair;
+
+    public Derived(var int initial = 3) {
+        super(initial);
+        this.pair.left = initial;
+        this.pair.right = 4;
+    }
+
+    public override int speak() {
+        return super.speak() + 2;
+    }
+
+    public int readProtected() {
+        return this.protectedHelper();
+    }
+
+    ~Derived() {
+        print("derived dtor\n");
+    }
+}
+
+class ConstructorOverload {
+    private var int value;
+
+    public ConstructorOverload(var int initial) {
+        this.value = initial;
+    }
+
+    public ConstructorOverload(var double initial) {
+        this.value = 2;
+    }
+
+    public int get() {
+        return this.value;
+    }
+}
+
+class PlainBase {
+    public PlainBase() {
+    }
+}
+
+class DestructorOnlyChild extends PlainBase {
+    public DestructorOnlyChild() {
+        super();
+    }
+
+    ~DestructorOnlyChild() {
+        print("derived-only dtor\n");
+    }
+}
+
+class DefaultParent {
+    public var int initial;
+
+    public DefaultParent(var int value = 11) {
+        this.initial = value;
+    }
+}
+
+class DefaultChild extends DefaultParent {
+    public DefaultChild() {
+    }
+}
+
+int select(var int value) {
+    return 1;
+}
+
+int select(var double value) {
+    return 2;
+}
+
+int withDefault(var int value, var int extra = 5) {
+    return value + extra;
+}
+
+int sumThree(var int first, var int second, var int third) {
+    return first + second + third;
+}
+
+int main() {
+    var Base item = new Derived(9);
+    if (item.speak() != 12 || item.readSecret() != 9 ||
+        item.choose(3) != 1 || item.choose(3.5) != 2 || item.weight(4) != 7) {
+        return 1;
+    }
+    if (select(8) != 1 || select(8.5) != 2 || withDefault(4) != 9 ||
+        sumThree(1, 2, 3) != 6) {
+        return 2;
+    }
+    var Derived nested = new Derived();
+    var ConstructorOverload integerChoice = new ConstructorOverload(7);
+    var ConstructorOverload doubleChoice = new ConstructorOverload(7.5);
+    var PlainBase polymorphicLifetime = new DestructorOnlyChild();
+    var DefaultChild automaticParent = new DefaultChild();
+    if (nested.pair.left != 3 || nested.pair.right != 4 ||
+        nested.readProtected() != 3 || integerChoice.get() != 7 ||
+        doubleChoice.get() != 2 || automaticParent.initial != 11) {
+        return 3;
+    }
+    print("inheritance and overloads pass\n");
+    return 42;
+}

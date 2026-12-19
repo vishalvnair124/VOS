@@ -1,0 +1,6 @@
+int main() {
+    var value = input();
+    print("You entered: ${value}\n");
+    print("next: ${int(value) + 1}\n");
+    return 0;
+}

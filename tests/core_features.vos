@@ -1,0 +1,36 @@
+int add(var int a, var int b = 0) {
+    return a + b;
+}
+
+int main() {
+    var int sum = 0;
+    var int i = 0;
+    while (i < 4) {
+        sum += i;
+        i++;
+    }
+
+    if (sum >= 6) {
+        sum = add(sum, 2);
+    } else {
+        sum = 0;
+    }
+
+    switch (sum) {
+        case 8:
+            print("switch eight\n");
+            break;
+        default:
+            print("switch default\n");
+            break;
+    }
+
+    var int neg = -15;
+    var int absolute = |neg|;
+    var int powered = 2 ^ 3;
+    var u32 flags = 0b1010;
+    var u32 masked = flags & 0b0011;
+
+    print("core features\n");
+    return sum;
+}

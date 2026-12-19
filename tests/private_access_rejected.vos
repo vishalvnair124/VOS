@@ -1,0 +1,8 @@
+class PrivateExample {
+    var int hidden;
+}
+
+int main() {
+    var PrivateExample example = new PrivateExample();
+    return example.hidden;
+}

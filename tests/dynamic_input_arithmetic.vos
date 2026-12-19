@@ -1,0 +1,29 @@
+int main() {
+    var value = input();
+    print("multiply: ${value * value}\n");
+    print("plus: ${value + 2}\n");
+    print("subtract: ${value - 2}\n");
+    print("divide: ${value / 2}\n");
+    print("remainder: ${value % 2}\n");
+    print("power: ${value ^ 2}\n");
+    print("bitwise: ${value & 3}\n");
+    print("bitwise or: ${value | 8}\n");
+    print("bitwise xor: ${value xor 3}\n");
+    print("left shift: ${value << 1}\n");
+    print("right shift: ${value >> 1}\n");
+    print("equal: ${value == 7}\n");
+    print("not equal: ${value != 8}\n");
+    print("less: ${value < 8}\n");
+    print("less or equal: ${value <= 7}\n");
+    print("greater: ${value > 5}\n");
+    print("greater or equal: ${value >= 7}\n");
+    print("logical and: ${value > 5 && value < 10}\n");
+    print("logical or: ${value < 5 || value > 6}\n");
+    print("short circuit: ${value < 5 && value > 6}\n");
+    print("parentheses: ${(value + 1) * (value - 1)}\n");
+    print("nested parentheses: ${value + (2 * (3 + 1))}\n");
+    print("logical not: ${!value}\n");
+    print("bitwise not: ${~value}\n");
+    print("absolute: ${|-value|}\n");
+    return 0;
+}

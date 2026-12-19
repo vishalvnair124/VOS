@@ -1,0 +1,4 @@
+int main() {
+    print("Hello World from VOS Language!\n");
+    return 42;
+}

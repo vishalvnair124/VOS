@@ -1,0 +1,4 @@
+int main() {
+    var value = input();
+    return int(value);
+}

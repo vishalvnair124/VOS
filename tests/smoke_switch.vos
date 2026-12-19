@@ -1,0 +1,12 @@
+int main() {
+    var int x = 8;
+    switch (x) {
+        case 8:
+            print("eight\n");
+            break;
+        default:
+            print("default\n");
+            break;
+    }
+    return 42;
+}
