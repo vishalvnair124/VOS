@@ -258,6 +258,3 @@ objdump -d hello_vos
 
 ---
 
-## License
-
-TBD (recommended: MIT or Apache 2.0)
