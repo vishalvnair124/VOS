@@ -2313,7 +2313,7 @@ static void write_elf64(const char*path,const CodeBuf*c){
     }
 
 int main(int argc,char**argv){
-        if(argc<2){fprintf(stderr,"usage: %s <input.vos> [-o output]\n",argv[0]);return 1;}
+        if(argc<2){fprintf(stderr,"usage: %s <input.vosl> [-o output]\n",argv[0]);return 1;}
         const char*out="a.out";if(argc>=4&&strcmp(argv[2],"-o")==0)out=argv[3];
         Arena a;arena_init(&a,16*1024*1024);char*src=read_file(&a,argv[1]);
         Lexer l={.arena=&a,.src=src,.pos=0,.line=1};lex_next(&l);

@@ -1,6 +1,6 @@
-# VOS Language (`.vos`) — Official Syntax Specification (v0.1)
+# VOS Language (`.vosl`) — Official Syntax Specification (v0.1)
 
-> **Purpose:** Official reference grammar for the VOS compiler (`vosc_boot` in C, self-hosted `vosc` in `.vos`).
+> **Purpose:** Official reference grammar for the VOS compiler (`vosc_boot` in C, self-hosted `vosc` in `.vosl`).
 >
 > **Core Design:** Clean, Java/Dart-inspired syntax with `var` declarations, explicit function return types, mandatory semicolons (`;`), zero legacy noise, and hardware-exact bare-metal capabilities for **VishalOS**.
 
@@ -32,7 +32,7 @@
 
 ## 2. Lexical Rules
 
-* **File extension:** `.vos`
+* **File extension:** `.vosl`
 
 * **Comments:**
 
@@ -463,9 +463,9 @@ var int answer = int("42");
 
 ## 10. Imports & Foreign Language Package Interop (planned)
 
-VOS supports native `.vos` module imports as well as **cross-language package imports** using a language prefix (`c:`, `cpp:`, `py:`, `rs:`, `js:`, `wasm:`) or an explicit `@ffi` binding.
+VOS supports native `.vosl` module imports as well as **cross-language package imports** using a language prefix (`c:`, `cpp:`, `py:`, `rs:`, `js:`, `wasm:`) or an explicit `@ffi` binding.
 
-### 10.1 Native `.vos` Module Imports
+### 10.1 Native `.vosl` Module Imports
 
 ```vos
 // Import an entire module
@@ -477,7 +477,7 @@ import kernel.memory as mem;
 
 // Import specific symbols
 from std.io import print, readLine;
-from ./utils.vos import add, sub;
+from ./utils.vosl import add, sub;
 ```
 
 ### 10.2 Importing Foreign Language Packages
@@ -508,7 +508,7 @@ import wasm "./crypto.wasm" as crypto;
 int puts(var *u8 s);
 ```
 
-> **Note:** In `--freestanding` mode (VishalOS kernel), only native `.vos` modules and static C/Rust object files with zero OS/runtime dependencies are allowed.
+> **Note:** In `--freestanding` mode (VishalOS kernel), only native `.vosl` modules and static C/Rust object files with zero OS/runtime dependencies are allowed.
 
 ## 11. Exceptions & Try-Catch (Java Style, planned)
 
@@ -651,22 +651,22 @@ Access defaults to `private`; an `override` modifier is valid only on a method w
 
 **VOS is a pure Ahead-of-Time (AOT) compiled language — NOT an interpreted language.**
 
-* **No VM / No Interpreter / No Garbage Collector:** Unlike Python or JavaScript, `.vos` source code is never read line-by-line at runtime.
+* **No VM / No Interpreter / No Garbage Collector:** Unlike Python or JavaScript, `.vosl` source code is never read line-by-line at runtime.
 
-* **Direct Raw Machine Code:** `vosc_boot` translates `.vos` source directly into native CPU opcode bytes (`x86_64` now; `ARM64` and `RISC-V` planned) without heavy external backends like LLVM or GCC at runtime.
+* **Direct Raw Machine Code:** `vosc_boot` translates `.vosl` source directly into native CPU opcode bytes (`x86_64` now; `ARM64` and `RISC-V` planned) without heavy external backends like LLVM or GCC at runtime.
 
 * **Zero External Dependencies:** Emitted executables contain zero `libc` calls, making them tiny (a few hundred bytes) and suitable for both standalone OS apps and bare-metal **VishalOS** kernel code.
 
 ### 13.2 How It Works (5-Stage Pipeline)
 
 ```text
-[ hello.vos ] --> [ 1. Lexer ] --> [ 2. Parser ] --> [ 3. Emitter ] --> [ 4. ELF64 Writer ] --> [ hello_vos ]
+[ hello.vosl ] --> [ 1. Lexer ] --> [ 2. Parser ] --> [ 3. Emitter ] --> [ 4. ELF64 Writer ] --> [ hello_vosl ]
                    (Tokens)         (AST Tree)       (x86_64 bytes)      (120-byte header)      (Native CPU)
 ```
 
 1. **Arena Memory (`Arena`):** Reserves one contiguous memory block via `mmap` for zero-overhead compiler allocations (no scattered `malloc`/`free` calls).
 
-2. **Lexer:** Scans raw `.vos` text into tokens (`TOK_VAR`, `TOK_INT_LIT`, `TOK_STR_LIT`, `TOK_SEMI`, etc.) while skipping whitespace and `//` comments.
+2. **Lexer:** Scans raw `.vosl` text into tokens (`TOK_VAR`, `TOK_INT_LIT`, `TOK_STR_LIT`, `TOK_SEMI`, etc.) while skipping whitespace and `//` comments.
 
 3. **Parser:** Builds an Abstract Syntax Tree (AST), enforcing operator precedence and mandatory semicolons (`;`).
 
@@ -686,11 +686,11 @@ Run these commands inside your WSL2 Ubuntu workspace (`~/vishalos/vos/`):
 # 1. Compile the Stage 1 bootstrap compiler (boot/main.c -> boot/vosc_boot)
 make boot
 
-# 2. Compile a .vos file into a native x86_64 executable
-./boot/vosc_boot tests/hello.vos -o hello_vos
+# 2. Compile a .vosl file into a native x86_64 executable
+./boot/vosc_boot tests/hello.vosl -o hello_vosl
 
 # 3. Run the compiled binary and print its exit code
-./hello_vos; echo "Exit code: $?"
+./hello_vosl; echo "Exit code: $?"
 
 # (Shortcut) Do steps 1–3 automatically in one command
 make test
@@ -700,10 +700,10 @@ make test
 
 ```bash
 # Inspect the 120-byte ELF64 header and load segment
-readelf -h -l hello_vos
+readelf -h -l hello_vosl
 
 # Disassemble the raw x86_64 CPU instructions starting at offset 0x78 (byte 120)
-objdump -D -b binary -m i386:x86-64 --start-address=0x78 hello_vos
+objdump -D -b binary -m i386:x86-64 --start-address=0x78 hello_vosl
 ```
 
 ### 13.5 Development Constraints

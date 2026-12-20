@@ -1,4 +1,4 @@
-# VOS Language (`.vos`)
+# VOS Language (`.vosl`)
 
 > **A full-spectrum programming language for VishalOS — spanning raw bare-metal assembly control up to declarative UI & web frameworks (like React, Flutter/Dart, and Next.js), with zero-copy interoperability across every major language.**
 
@@ -123,11 +123,11 @@ VOS Language avoids C++ bloat and massive LLVM dependencies by following a pure 
    - A minimal bootstrap compiler (`lexer.c`, `parser.c`, `sema.c`, `emit_x86_64.c`, `elf64.c`) using a single `mmap` memory arena.
    - Emits raw x86_64 opcode bytes directly into a 120-byte ELF64 header—no linker required for standalone binaries.
    - Provides the currently implemented procedural, I/O, control-flow, primitive, collection-array, and OOP subset described above.
-2. **Stage 2 — Self-Hosting (`vosc.vos`)**
+2. **Stage 2 — Self-Hosting (`vosc.vosl`)**
    - Rewrite the compiler in VOS Language itself using `@soa` AST arrays and 64-byte cache-aligned arenas (`@cache_align(64)`).
-   - Compile `vosc.vos` with `vosc_boot` → `vosc_stage1`, then compile `vosc.vos` with `vosc_stage1` → final `vosc`.
+   - Compile `vosc.vosl` with `vosc_boot` → `vosc_stage1`, then compile `vosc.vosl` with `vosc_stage1` → final `vosc`.
 3. **Stage 3 — Multi-Arch, Frameworks & Interop Expansion**
-   - Add native emitters (`emit_arm64.vos`, `emit_riscv64.vos`, `pe64.vos` for Windows `.exe`, `wasm.vos` for the web).
+   - Add native emitters (`emit_arm64.vosl`, `emit_riscv64.vosl`, `pe64.vosl` for Windows `.exe`, `wasm.vosl` for the web).
    - Add `frameworks/` (`vui` declarative UI engine, `vweb` backend framework, `vai` GPU tensor engine) and dynamic `dlopen`/`dlsym` interop bridges.
 
 ---
@@ -165,51 +165,51 @@ vos/
 ├── Makefile
 ├── boot/                       # Stage 1: Zero-dependency pure C bootstrap compiler
 │   ├── arena.c                 # Single mmap bump allocator
-│   ├── lexer.c                 # Tokenizer for .vos syntax
+│   ├── lexer.c                 # Tokenizer for .vosl syntax
 │   ├── parser.c                # Recursive descent + Pratt parser
 │   ├── sema.c                  # Type checker, struct layout & memory regions
 │   ├── emit_x86_64.c           # Raw x86_64 machine-code byte emitter
 │   ├── elf64.c                 # Minimal ELF64 executable writer
-│   └── main.c                  # CLI entry point (./vosc_boot input.vos -o out)
+│   └── main.c                  # CLI entry point (./vosc_boot input.vosl -o out)
 │
-├── compiler/                   # Stage 2: Self-hosted VOS Language compiler (written in .vos)
-│   ├── main.vos
+├── compiler/                   # Stage 2: Self-hosted VOS Language compiler (written in .vosl)
+│   ├── main.vosl
 │   ├── frontend/
-│   │   ├── lexer.vos
-│   │   ├── parser.vos
-│   │   └── ast.vos             # @soa cache-aligned AST nodes
+│   │   ├── lexer.vosl
+│   │   ├── parser.vosl
+│   │   └── ast.vosl             # @soa cache-aligned AST nodes
 │   ├── sema/
-│   │   ├── types.vos           # Primitives, classes, generics, unstructured 'any'
-│   │   ├── regions.vos         # @stack, @dma, @mmio, @gpu_pinned safety
-│   │   └── security.vos        # CapID & @zero_on_drop verification
+│   │   ├── types.vosl           # Primitives, classes, generics, unstructured 'any'
+│   │   ├── regions.vosl         # @stack, @dma, @mmio, @gpu_pinned safety
+│   │   └── security.vosl        # CapID & @zero_on_drop verification
 │   ├── backend/
 │   │   ├── arch/
-│   │   │   ├── x86_64.vos      # AVX/SSE + REX/ModR/M encoder
-│   │   │   ├── arm64.vos       # Fixed 32-bit ARM64 encoder
-│   │   │   └── riscv64.vos     # Fixed 32-bit RISC-V encoder
+│   │   │   ├── x86_64.vosl      # AVX/SSE + REX/ModR/M encoder
+│   │   │   ├── arm64.vosl       # Fixed 32-bit ARM64 encoder
+│   │   │   └── riscv64.vosl     # Fixed 32-bit RISC-V encoder
 │   │   └── format/
-│   │       ├── elf64.vos       # Linux & VishalOS binaries
-│   │       ├── pe64.vos        # Windows .exe binaries
-│   │       └── wasm.vos        # WebAssembly output for web frameworks
+│   │       ├── elf64.vosl       # Linux & VishalOS binaries
+│   │       ├── pe64.vosl        # Windows .exe binaries
+│   │       └── wasm.vosl        # WebAssembly output for web frameworks
 │   └── interop/                # Compile-time foreign import codegen
-│       ├── c_cpp.vos
-│       ├── python.vos
-│       ├── java.vos
-│       ├── js_ts.vos
-│       ├── php.vos
-│       ├── csharp.vos
-│       ├── go_rust.vos
-│       └── dart.vos
+│       ├── c_cpp.vosl
+│       ├── python.vosl
+│       ├── java.vosl
+│       ├── js_ts.vosl
+│       ├── php.vosl
+│       ├── csharp.vosl
+│       ├── go_rust.vosl
+│       └── dart.vosl
 │
 ├── runtime/                    # Lightweight hosted runtime (omitted in --freestanding)
-│   ├── mem_dma.vos             # Page-locked @dma / @gpu_pinned allocator
-│   ├── vring.vos               # Lock-free shared-memory IPC queues
-│   ├── reactive.vos            # Signal graph for @state / @computed / @effect
+│   ├── mem_dma.vosl             # Page-locked @dma / @gpu_pinned allocator
+│   ├── vring.vosl               # Lock-free shared-memory IPC queues
+│   ├── reactive.vosl            # Signal graph for @state / @computed / @effect
 │   └── bridges/                # Dynamic dlopen/dlsym runtime glue
-│       ├── py_dlpack.vos       # CPython + DLPack capsule bridge
-│       ├── jvm_jni.vos         # libjvm + DirectByteBuffer bridge
-│       ├── js_bridge.vos       # QuickJS/V8 SharedArrayBuffer bridge
-│       └── php_bridge.vos      # PHP FFI bridge
+│       ├── py_dlpack.vosl       # CPython + DLPack capsule bridge
+│       ├── jvm_jni.vosl         # libjvm + DirectByteBuffer bridge
+│       ├── js_bridge.vosl       # QuickJS/V8 SharedArrayBuffer bridge
+│       └── php_bridge.vosl      # PHP FFI bridge
 │
 ├── frameworks/                 # First-party frameworks built in pure VOS Language
 │   ├── vui/                    # Declarative UI framework (React / Flutter / Dart style)
@@ -218,21 +218,21 @@ vos/
 │
 ├── std/                        # Dual-layer standard library
 │   ├── core/                   # Bare-metal safe (no OS required)
-│   │   ├── math.vos
-│   │   ├── atomic.vos
+│   │   ├── math.vosl
+│   │   ├── atomic.vosl
 │   │   ├── collections/        # array, list, tuple, stack, queue, map, set
-│   │   └── crypto.vos          # @zero_on_drop security helpers
+│   │   └── crypto.vosl          # @zero_on_drop security helpers
 │   └── os/                     # Hosted OS wrappers (VishalOS, Linux, Windows)
-│       ├── fs.vos
-│       ├── net.vos
-│       └── thread.vos
+│       ├── fs.vosl
+│       ├── net.vosl
+│       └── thread.vosl
 │
 ├── tests/                      # Unit & end-to-end tests
-│   ├── hello.vos
-│   ├── oop_and_structs.vos
-│   ├── hardware_cache.vos
-│   ├── ui_counter.vos
-│   └── interop_bridges.vos
+│   ├── hello.vosl
+│   ├── oop_and_structs.vosl
+│   ├── hardware_cache.vosl
+│   ├── ui_counter.vosl
+│   └── interop_bridges.vosl
 │
 └── docs/
     ├── syntax_spec.md          # Frozen VOS Language grammar specification
@@ -248,11 +248,11 @@ vos/
 make boot
 
 # 2. Compile and run your first VOS Language program
-./boot/vosc_boot tests/hello.vos -o hello_vos
-./hello_vos
+./boot/vosc_boot tests/hello.vosl -o hello_vosl
+./hello_vosl
 
 # 3. Inspect the emitted raw machine code
-objdump -d hello_vos
+objdump -d hello_vosl
 
 # 4. Build and run the complete bootstrap test suite
 make test
