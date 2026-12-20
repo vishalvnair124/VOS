@@ -22,74 +22,72 @@ VOS Language is designed so you only need **one language** for the entire comput
 
 ---
 
+## Current Development Status
+
+The project is now in the **stage-1 bootstrap implementation**. The exact aim remains a full-spectrum VOS Language, but the features below describe what is working today rather than future target syntax:
+
+- **Implemented in `vosc_boot`:** variables and explicit/inferred types, multi-function programs, parameters and trailing defaults, overload resolution, integer/double/bool/string types, arithmetic and power, absolute value, bitwise and compound operators, comparisons and logical operators, primitive casts, hosted `print()` and `input()`, string interpolation, `if`/`else`, `switch`, `while`, `do-while`, C-style and range `for`, `break`, `continue`, and raw x86_64 ELF64 output.
+- **Implemented OOP subset:** classes, fields, constructors, destructors, methods, single inheritance, `override`, `super`, public/private/protected access, nested struct fields, ambiguous-overload rejection, object arrays, and array resize/destructor behavior.
+- **Bootstrap collection subset:** fixed/native arrays and class-object arrays are supported. Dynamic lists, tuples, maps, sets, stacks, queues, `vring`, and linked lists are not yet implemented.
+- **Future language targets:** raw pointers and hardware region pointers, `@packed` structs, module imports and foreign-language interop, exception handling, freestanding VishalOS execution, ARM64/RISC-V/WASM emitters, reactive UI primitives, and first-party frameworks are planned and not currently implemented by `vosc_boot`.
+
+The specification and examples are therefore divided into two categories: **implemented bootstrap syntax** and **planned language syntax**. Planned syntax must not be assumed to compile until it is marked implemented.
+
+---
+
 ## Language Features
 
-### 1. Complete Type System & Data Structures
-- **Primitives & Hardware Types:** `u1`–`u64`, `i8`–`i64`, `f16`/`f32`/`f64`, `bool`, `char`, `str`, `usize`, `be16`/`be32`/`be64`, `any` (unstructured).
-- **Low-Level Memory & SIMD:** Raw pointers (`*T`, `*mmio T`, `*@dma T`), non-aliasing pointers by default, `vec4<f32>`/`vec8<f32>`/`vec16<u8>` SIMD vectors, bitfields, `@packed` structs, and `@cache_align(64)`.
-- **Built-In Collections:**
-  - Fixed & Dynamic **Arrays / Lists** (`Array<T, N>`, `list<T>`)
-  - **Tuples** (`(i32, str, f32)`)
-  - **Stacks, Queues & Ring Buffers** (`stack<T>`, `queue<T>`, `VRing<T>`)
-  - **Hash Maps / Dictionaries & Sets** (`map<K, V>`, `set<T>`)
-  - **Structs (`struct`), Struct-of-Arrays (`@soa`), Unions, Enums, and Classes (`class`)**
+### 1. Implemented and Planned Type System
+- **Implemented bootstrap types:** `int`, `double`, `bool`, `string`, `void`, `u8`, `u16`, `u32`, `u64`, `usize`.
+- **Implemented collections:** fixed/native arrays and class-object arrays. Object arrays support `new Counter[n]()` and `resize(n)`.
+- **Planned target types:** `u1`–`u64`, `i8`–`i64`, `f16`/`f32`/`f64`, `char`, `str`, `be16`/`be32`/`be64`, and `any`.
+- **Planned low-level features:** raw pointers (`*T`, `*mmio T`, `*@dma T`), `@packed`/`@soa` structs, SIMD vectors, bitfields, cache alignment, DMA/GPU memory regions, and security annotations.
+- **Planned collections:** dynamic lists, tuples, maps, sets, stacks, queues, ring buffers, linked lists, and other standard containers.
 
 ### 2. One Language: From Bare Metal to Reactive UI Frameworks
 
+The following example uses syntax currently accepted by `vosc_boot`:
+
 ```vos
-// ── Universal Imports (Zero Rewriting) ─────────────────────────
-@c_import("zlib.h", link = "z")
-@py_import("torch") as torch
-@java_import("com.vishal.Analytics")
-@js_import("./ui/formatter.js")
-@php_import("./api/legacy_auth.php")
+class Counter {
+    private var int value;
 
-// ── Security & Privacy ─────────────────────────────────────────
-@zero_on_drop
-struct SecretKey {
-    bytes: [32]u8
-}
-
-// ── Assembly / Hardware Level (Bare Metal & GPU) ───────────────
-@cache_align(64)
-fn dispatch_tensor(buf: *@gpu_pinned f32, doorbell: *mmio u64, count: usize) -> void {
-    @prefetch(buf, level = .L1, mode = .Read)
-    let t = torch.from_dlpack(@to_dlpack(buf, [count]))   // Python (0-copy)
-    Analytics.process(jvm.direct_buffer(buf, count * 4))  // Java (0-copy)
-    *doorbell = @phys_addr(buf)                           // Direct GPU doorbell
-}
-
-// ── OOP Class (Java / C++ / Dart Style) ────────────────────────
-class SensorNode {
-    private id: u32
-    public readings: list<f32> = []
-    public meta: (str, bool) = ("active", true)
-
-    fn new(id: u32) {
-        this.id = id
+    public Counter(var int start = 0) {
+        this.value = start;
     }
 
-    fn scale = (factor: f32) -> list<f32> => {
-        return this.readings.map((x) => x * factor)
+    public void add(var int amount = 1) {
+        this.value += amount;
+    }
+
+    public int get() {
+        return this.value;
+    }
+
+    ~Counter() {
+        print("counter destroyed\n");
     }
 }
 
-// ── Declarative UI Component (React / Flutter / Dart Style) ────
-@component
-fn CounterApp() -> Widget {
-    let count = @state(0)
+int main() {
+    var Counter counter = new Counter(3);
+    counter.add(4);
 
-    return Column(padding = 16, gap = 12) {
-        Text("VishalOS Counter: ${count.value}", size = 24, weight = .Bold)
-        Row(gap = 8) {
-            Button(label = "+", on_click = () => count.value += 1)
-            Button(label = "Reset", on_click = () => count.value = 0)
-        }
+    var int number = int(input("Enter a number: "));
+    print("Counter: ${counter.get()}, entered: ${number}\n");
+
+    if (counter.get() == 7) {
+        return 42;
+    } else {
+        return 1;
     }
 }
 ```
 
 ### 3. Framework-Building Superpowers
+
+These features are planned target capabilities for later stages of VOS; they are not implemented by `vosc_boot`.
+
 - **Fine-Grained Reactivity (`@state`, `@computed`, `@effect`):** Built-in signal graph updates only the exact UI nodes or data streams that change—no heavy Virtual DOM diffing overhead.
 - **Compile-Time Macros & Decorators (`comptime`):** Powers `@component`, `@route("/api/users")`, `@entity`, and ORM/validation frameworks with zero runtime reflection cost.
 - **Stackless Async & Concurrency:** Lightweight coroutines over `@arena` memory enable millions of concurrent HTTP/WebSocket connections or smooth 120 FPS UI animations.
@@ -99,7 +97,7 @@ fn CounterApp() -> Widget {
 
 ## Universal Interoperability Matrix
 
-VOS Language acts as the **off-heap memory owner** (`@dma` / `@gpu_pinned`) and exposes zero-copy views or native ABI bridges to each language:
+The interoperability syntax below is a planned stage-3 design. Foreign imports are not implemented by `vosc_boot`. VOS Language will act as the **off-heap memory owner** (`@dma` / `@gpu_pinned`) and expose zero-copy views or native ABI bridges to each language:
 
 | Language | Import Directive | Bridge Mechanism |
 | :--- | :--- | :--- |
@@ -124,6 +122,7 @@ VOS Language avoids C++ bloat and massive LLVM dependencies by following a pure 
 1. **Stage 1 — `vosc_boot` (Pure C, Zero External Libraries)**
    - A minimal bootstrap compiler (`lexer.c`, `parser.c`, `sema.c`, `emit_x86_64.c`, `elf64.c`) using a single `mmap` memory arena.
    - Emits raw x86_64 opcode bytes directly into a 120-byte ELF64 header—no linker required for standalone binaries.
+   - Provides the currently implemented procedural, I/O, control-flow, primitive, collection-array, and OOP subset described above.
 2. **Stage 2 — Self-Hosting (`vosc.vos`)**
    - Rewrite the compiler in VOS Language itself using `@soa` AST arrays and 64-byte cache-aligned arenas (`@cache_align(64)`).
    - Compile `vosc.vos` with `vosc_boot` → `vosc_stage1`, then compile `vosc.vos` with `vosc_stage1` → final `vosc`.
@@ -254,6 +253,9 @@ make boot
 
 # 3. Inspect the emitted raw machine code
 objdump -d hello_vos
+
+# 4. Build and run the complete bootstrap test suite
+make test
 ```
 
 ---
