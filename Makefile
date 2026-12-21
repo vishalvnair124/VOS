@@ -5,7 +5,7 @@ TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_
 .PHONY: boot test clean
 
 boot:
-	$(CC) $(CFLAGS) boot/main.c -o boot/vosc_boot
+	$(CC) $(CFLAGS) boot/main.c boot/arena.c boot/lexer.c boot/parser.c boot/sema.c boot/emit_x64.c -o boot/vosc_boot
 
 test: boot
 	@set -eu; \

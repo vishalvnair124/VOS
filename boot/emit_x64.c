@@ -1,0 +1,1467 @@
+#define _DEFAULT_SOURCE
+#include "vosl.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static void emit_u8(CodeBuf*c,uint8_t v){if(c->len>=c->cap){fprintf(stderr,"error: code buffer full\n");exit(1);}c->buf[c->len++]=v;}
+static void emit_u32(CodeBuf*c,uint32_t v){for(int i=0;i<4;i++)emit_u8(c,(uint8_t)(v>>(i*8))); }
+static void emit_i32(CodeBuf*c,int32_t v){emit_u32(c,(uint32_t)v);}
+static void emit_u64(CodeBuf*c,uint64_t v){for(int i=0;i<8;i++)emit_u8(c,(uint8_t)(v>>(i*8))); }
+
+#define MAX_SYMS 128
+#define MAX_STRINGS 128
+#define MAX_INPUT_TEMPS 48
+typedef struct { const char*name; size_t len; int32_t off,len_off; Token type; bool is_object,is_array,is_owned; } VSym;
+typedef struct { VSym items[MAX_SYMS]; size_t count; int32_t next_off; } SymTable;
+static Class *class_find(Program*p,Token name) {
+    for(Class*c=p->classes;c;c=c->next)
+        if(c->name.len==name.len&&memcmp(c->name.start,name.start,name.len)==0)return c;
+    return NULL;
+}
+static VSym *sym_find(SymTable*s,Token name) {
+    for(size_t i=0;i<s->count;i++)if(s->items[i].len==name.len&&memcmp(s->items[i].name,name.start,name.len)==0)return &s->items[i];
+    return NULL;
+}
+static VSym *sym_add(SymTable*s,Token name) {
+    if(s->count>=MAX_SYMS){fprintf(stderr,"error: too many variables\n");exit(1);}
+    if(sym_find(s,name)){fprintf(stderr,"line %zu: variable already defined\n",name.line);exit(1);}
+    VSym*v=&s->items[s->count++];memset(v,0,sizeof(*v));v->name=name.start;v->len=name.len;
+    s->next_off+=8;v->off=s->next_off;return v;
+}
+static VSym *sym_add_typed(SymTable*s,Token name,Token type,Program*p) {
+    VSym*v=sym_add(s,name);v->type=type;
+    if(type.start&&class_find(p,type))v->is_object=true;
+    return v;
+}
+static int32_t sym_add_len_slot(SymTable*s,VSym*v) {
+    s->next_off+=8;v->len_off=s->next_off;v->is_array=true;return v->len_off;
+}
+
+typedef struct { size_t patch_pos; const char*data; size_t len; } StringFix;
+typedef struct { StringFix items[MAX_STRINGS];size_t count; } StringPool;
+typedef struct { Function*target;size_t patch_pos; } CallFix;
+typedef struct { CallFix items[256];size_t count;} CallFixPool;
+typedef struct { size_t breaks[256]; size_t break_count; size_t continues[256]; size_t continue_count; } LoopCtx;
+
+static void patch_jump(CodeBuf*c,size_t patch) {
+    int32_t disp=(int32_t)(c->len-(patch+5));if(c->buf[patch]==0x0F)disp=(int32_t)(c->len-(patch+6));
+    size_t pos=patch+(c->buf[patch]==0x0F?2:1);memcpy(c->buf+pos,&disp,4);
+}
+typedef struct {
+    CodeBuf*cb;SymTable*st;StringPool*sp;CallFixPool*calls;LoopCtx*loop;
+    Arena*arena;Program*program;Function*function;Class*current_class;
+    Expr*input_exprs[MAX_INPUT_TEMPS];int32_t input_offsets[MAX_INPUT_TEMPS];size_t input_count;
+} EmitCtx;
+
+#define SCRATCH_RET 8000
+#define SCRATCH_ARRAY_PTR 8008
+#define SCRATCH_ARRAY_NEWLEN 8016
+#define SCRATCH_ARRAY_OLDLEN 8024
+#define SCRATCH_ARRAY_INDEX 8032
+#define SCRATCH_ARRAY_NEWBASE 8040
+#define SCRATCH_DTOR_PTR 8048
+
+static int32_t input_temp_offset(EmitCtx*x,Expr*e) {
+    for(size_t i=0;i<x->input_count;i++)if(x->input_exprs[i]==e)return x->input_offsets[i];
+    if(x->input_count>=MAX_INPUT_TEMPS){
+        fprintf(stderr,"line %zu: too many input expressions in one function\n",e->name.line);exit(1);
+    }
+    int32_t off=3072+(int32_t)x->input_count*96;
+    x->input_exprs[x->input_count]=e;x->input_offsets[x->input_count]=off;x->input_count++;
+    return off;
+}
+
+static size_t class_size(Class*c) { return c->size; }
+
+static Token expr_type(EmitCtx*,Expr*);
+
+static Class *expr_class(EmitCtx*x,Expr*e) {
+    return e?class_find(x->program,expr_type(x,e)):NULL;
+}
+
+static Field *field_find(Class*c,Token name) {
+    for(;c;c=c->base)for(Field*f=c->fields;f;f=f->next)
+        if(f->name.len==name.len&&memcmp(f->name.start,name.start,name.len)==0)return f;
+    return NULL;
+}
+
+static Field *struct_field_find(Struct*s,Token name) {
+    if(!s)return NULL;
+    for(Field*f=s->fields;f;f=f->next)if(same_token(f->name,name))return f;
+    return NULL;
+}
+
+static Struct *expr_struct_type(EmitCtx*,Expr*);
+static Field *field_find_for_expr(EmitCtx*x,Expr*base,Token name) {
+    Class*c=expr_class(x,base);
+    if(c)return field_find(c,name);
+    return struct_field_find(expr_struct_type(x,base),name);
+}
+
+static Struct *expr_struct_type(EmitCtx*x,Expr*e) {
+    if(!e)return NULL;
+    if(e->kind==EXPR_MEMBER){
+        Field*f=field_find_for_expr(x,e->lhs,e->name);
+        return f?f->struct_type:NULL;
+    }
+    if(e->kind==EXPR_INDEX)return expr_struct_type(x,e->lhs);
+    if(e->kind==EXPR_VAR){
+        VSym*v=sym_find(x->st,e->name);
+        return v?struct_find_decl(x->program,x->current_class,v->type):NULL;
+    }
+    return NULL;
+}
+
+static bool can_access(Access access,Class*owner,EmitCtx*x) {
+    if(access==ACCESS_PUBLIC)return true;
+    if(!owner)return false;
+    if(access==ACCESS_PRIVATE)return x->current_class==owner;
+    return is_subclass(x->current_class,owner);
+}
+
+static void check_field_access(EmitCtx*x,Field*f,Token name) {
+    Class*owner=f->owner?f->owner:(f->struct_owner?f->struct_owner->owner:NULL);
+    if(!can_access(f->access,owner,x)){
+        fprintf(stderr,"line %zu: field '%.*s' is not accessible here\n",name.line,(int)name.len,name.start);exit(1);
+    }
+}
+
+static Function *resolve_overload(EmitCtx*,Class*,Token,ExprList*,bool,bool,bool);
+
+static Token builtin_type(TokenKind kind) {
+    Token t={.kind=kind};
+    switch(kind){
+        case TOK_INT_TYPE:t.start="int";t.len=3;break;
+        case TOK_DOUBLE:t.start="double";t.len=6;break;
+        case TOK_STRING:t.start="string";t.len=6;break;
+        case TOK_BOOL:t.start="bool";t.len=4;break;
+        case TOK_VOID:t.start="void";t.len=4;break;
+        case TOK_U8:t.start="u8";t.len=2;break;
+        case TOK_U16:t.start="u16";t.len=3;break;
+        case TOK_U32:t.start="u32";t.len=3;break;
+        case TOK_U64:t.start="u64";t.len=3;break;
+        case TOK_USIZE:t.start="usize";t.len=5;break;
+        default:break;
+    }
+    return t;
+}
+
+static Token expr_type(EmitCtx*x,Expr*e) {
+    if(!e)return (Token){0};
+    switch(e->kind){
+        case EXPR_INT:return builtin_type(TOK_INT_TYPE);
+        case EXPR_FLOAT:return builtin_type(TOK_DOUBLE);
+        case EXPR_STR:return builtin_type(TOK_STRING);
+        case EXPR_BOOL:return builtin_type(TOK_BOOL);
+        case EXPR_NULL:return (Token){.kind=TOK_NULL,.start="null",.len=4};
+        case EXPR_VAR:{
+            VSym*v=sym_find(x->st,e->name);return v?v->type:(Token){0};
+        }
+        case EXPR_NEW_OBJECT:case EXPR_NEW_ARRAY:return e->name;
+        case EXPR_INDEX:return expr_type(x,e->lhs);
+        case EXPR_MEMBER:{
+            Field*f=field_find_for_expr(x,e->lhs,e->name);
+            return f?f->type:(Token){0};
+        }
+        case EXPR_CALL:{
+            if(e->lhs){
+                if(e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER){
+                    Function*f=resolve_overload(x,x->current_class?x->current_class->base:NULL,e->name,e->args,false,true,false);
+                    return f?f->ret_type:(Token){0};
+                }
+                Class*c=class_find(x->program,expr_type(x,e->lhs));
+                Function*f=resolve_overload(x,c,e->name,e->args,false,true,false);
+                return f?f->ret_type:(Token){0};
+            }
+            if(e->name.kind==TOK_SUPER){
+                Class*c=x->current_class?x->current_class->base:NULL;
+                Function*f=resolve_overload(x,c,c?c->name:e->name,e->args,false,true,true);
+                return f?f->ret_type:(Token){0};
+            }
+            Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false);
+            return f?f->ret_type:(Token){0};
+        }
+        case EXPR_UNARY:{
+            if(e->op==TOK_BANG)return builtin_type(TOK_BOOL);
+            Token operand=expr_type(x,e->lhs);
+            return operand.kind==TOK_INPUT_VALUE?builtin_type(TOK_INT_TYPE):operand;
+        }
+        case EXPR_ABS:{
+            Token operand=expr_type(x,e->lhs);
+            return operand.kind==TOK_INPUT_VALUE?builtin_type(TOK_INT_TYPE):operand;
+        }
+        case EXPR_BIN:{
+            if(e->op==TOK_EQEQ||e->op==TOK_NE||e->op==TOK_LT||e->op==TOK_LE||
+               e->op==TOK_GT||e->op==TOK_GE||e->op==TOK_AND_AND||e->op==TOK_OR_OR)
+                return builtin_type(TOK_BOOL);
+            Token left=expr_type(x,e->lhs),right=expr_type(x,e->rhs);
+            return left.kind==TOK_DOUBLE||right.kind==TOK_DOUBLE?builtin_type(TOK_DOUBLE):builtin_type(TOK_INT_TYPE);
+        }
+        case EXPR_INPUT:return (Token){.kind=TOK_INPUT_VALUE,.start="input_value",.len=11};
+        case EXPR_CAST:return e->name;
+    }
+    return (Token){0};
+}
+
+static size_t expr_list_count(ExprList*args) {
+    size_t n=0;for(;args;args=args->next)n++;return n;
+}
+
+static Token param_type(EmitCtx*x,Param*p) {
+    if(p->type.start)return p->type;
+    return p->has_default?expr_type(x,p->def):(Token){0};
+}
+
+static bool argument_type_matches(EmitCtx*x,Token actual,Token expected,bool*exact) {
+    if(!actual.start||!expected.start)return true;
+    if(actual.kind==TOK_NULL){
+        Class*expected_class=class_find(x->program,expected);
+        return expected_class||expected.kind==TOK_STRING;
+    }
+    if(same_token(actual,expected)){*exact=true;return true;}
+    Class*actual_class=class_find(x->program,actual);
+    Class*expected_class=class_find(x->program,expected);
+    return actual_class&&expected_class&&is_subclass(actual_class,expected_class);
+}
+
+static bool overload_matches(EmitCtx*x,Function*f,ExprList*args,size_t*exact_count,size_t*defaults) {
+    size_t actual_count=expr_list_count(args),param_count=0;
+    for(Param*p=f->params;p;p=p->next)param_count++;
+    if(actual_count>param_count||param_count>(f->owner?5u:6u))return false;
+    ExprList*arg=args;Param*p=f->params;*exact_count=0;*defaults=0;
+    for(;p;p=p->next){
+        if(arg){
+            bool exact=false;
+            if(!argument_type_matches(x,expr_type(x,arg->expr),param_type(x,p),&exact))return false;
+            if(exact)(*exact_count)++;
+            arg=arg->next;
+        }else{
+            if(!p->has_default)return false;
+            (*defaults)++;
+        }
+    }
+    return true;
+}
+
+static Function *resolve_overload(EmitCtx*x,Class*owner,Token name,ExprList*args,
+                                  bool global_only,bool include_ancestors,bool constructor) {
+    Function*best=NULL;size_t best_exact=0,best_defaults=SIZE_MAX,best_depth=SIZE_MAX;
+    bool ambiguous=false;
+    size_t depth=0;
+    for(Class*scope=owner;;scope=include_ancestors&&scope?scope->base:NULL,depth++){
+        for(Function*f=x->program->functions;f;f=f->next){
+            if(global_only?f->owner!=NULL:f->owner!=scope)continue;
+            if(!same_token(f->name,name))continue;
+            if(f->is_constructor!=constructor||f->is_destructor)continue;
+            size_t exact=0,defaults=0;
+            if(!overload_matches(x,f,args,&exact,&defaults))continue;
+            if(!best||exact>best_exact||
+               (exact==best_exact&&defaults<best_defaults)||
+               (exact==best_exact&&defaults==best_defaults&&depth<best_depth)){
+                best=f;best_exact=exact;best_defaults=defaults;best_depth=depth;ambiguous=false;
+            }else if(exact==best_exact&&defaults==best_defaults&&depth==best_depth){
+                ambiguous=true;
+            }
+        }
+        if(global_only||!include_ancestors||!scope)break;
+    }
+    if(ambiguous){
+        fprintf(stderr,"line %zu: ambiguous overload for '%.*s'\n",name.line,(int)name.len,name.start);exit(1);
+    }
+    return best;
+}
+
+static void emit_call_fixup(EmitCtx*x,Function*target) {
+    if(x->calls->count>=256){fprintf(stderr,"error: too many calls\n");exit(1);}
+    emit_u8(x->cb,0xE8);CallFix*f=&x->calls->items[x->calls->count++];
+    f->target=target;f->patch_pos=x->cb->len;emit_u32(x->cb,0);
+}
+
+static void emit_mmap(CodeBuf*c,uint64_t size) {
+    emit_u8(c,0xB8);emit_u32(c,9);                   /* sys_mmap */
+    emit_u8(c,0x31);emit_u8(c,0xFF);               /* addr = NULL */
+    emit_u8(c,0x48);emit_u8(c,0xBE);emit_u64(c,size);
+    emit_u8(c,0xBA);emit_u32(c,3);                 /* PROT_READ | PROT_WRITE */
+    emit_u8(c,0x41);emit_u8(c,0xBA);emit_u32(c,0x22); /* MAP_PRIVATE | MAP_ANONYMOUS */
+    emit_u8(c,0x49);emit_u8(c,0xC7);emit_u8(c,0xC0);emit_u32(c,UINT32_MAX);
+    emit_u8(c,0x45);emit_u8(c,0x31);emit_u8(c,0xC9); /* offset = 0 */
+    emit_u8(c,0x0F);emit_u8(c,0x05);
+}
+
+static void emit_epilogue(CodeBuf*c) {
+    emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xEC);emit_u8(c,0x5D);emit_u8(c,0xC3);
+}
+static void emit_expr(EmitCtx*,Expr*);
+static void emit_store_rax_rbp(CodeBuf*,int32_t);
+
+static void emit_load_string(EmitCtx*x,Token t) {
+    if(x->sp->count>=MAX_STRINGS){fprintf(stderr,"error: too many string literals\n");exit(1);}
+    emit_u8(x->cb,0x48);emit_u8(x->cb,0x8D);emit_u8(x->cb,0x35);
+    StringFix*f=&x->sp->items[x->sp->count++];f->patch_pos=x->cb->len;f->data=t.start;f->len=t.len;emit_i32(x->cb,0);
+}
+
+static void emit_parse_decimal(CodeBuf*c,bool bounded) {
+    emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xC0);
+    emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xC9);
+    emit_u8(c,0x45);emit_u8(c,0x31);emit_u8(c,0xD2);
+    size_t empty_a=SIZE_MAX,empty_b=SIZE_MAX;
+    if(bounded){
+        emit_u8(c,0x4C);emit_u8(c,0x39);emit_u8(c,0xC9);
+        empty_a=c->len;emit_u8(c,0x0F);emit_u8(c,0x83);emit_i32(c,0);
+    }else{
+        emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xF6);
+        empty_a=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+        emit_u8(c,0x4C);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0x04);emit_u8(c,0x0E);
+        emit_u8(c,0x45);emit_u8(c,0x84);emit_u8(c,0xC0);
+        empty_b=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+    }
+
+    emit_u8(c,0x4C);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0x04);emit_u8(c,0x0E);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'-');
+    size_t not_minus=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0x41);emit_u8(c,0xBA);emit_u32(c,1);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    size_t skip_plus=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+    patch_jump(c,not_minus);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'+');
+    size_t not_plus=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    size_t loop=c->len;patch_jump(c,skip_plus);patch_jump(c,not_plus);
+
+    size_t stop;
+    if(bounded){
+        emit_u8(c,0x4C);emit_u8(c,0x39);emit_u8(c,0xC9);
+        stop=c->len;emit_u8(c,0x0F);emit_u8(c,0x83);emit_i32(c,0);
+        emit_u8(c,0x4C);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0x04);emit_u8(c,0x0E);
+    }else{
+        emit_u8(c,0x4C);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0x04);emit_u8(c,0x0E);
+        emit_u8(c,0x45);emit_u8(c,0x84);emit_u8(c,0xC0);
+        stop=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+    }
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'0');
+    size_t low=c->len;emit_u8(c,0x0F);emit_u8(c,0x82);emit_i32(c,0);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'9');
+    size_t high=c->len;emit_u8(c,0x0F);emit_u8(c,0x87);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0x6B);emit_u8(c,0xC0);emit_u8(c,10);
+    emit_u8(c,0x49);emit_u8(c,0x83);emit_u8(c,0xE8);emit_u8(c,'0');
+    emit_u8(c,0x4C);emit_u8(c,0x01);emit_u8(c,0xC0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(loop-(back+4)));
+    size_t sign=c->len;
+    patch_jump(c,stop);
+    patch_jump(c,low);patch_jump(c,high);
+    emit_u8(c,0x4D);emit_u8(c,0x85);emit_u8(c,0xD2);
+    size_t positive=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD8);
+    patch_jump(c,positive);
+    if(empty_a!=SIZE_MAX)patch_jump(c,empty_a);
+    if(empty_b!=SIZE_MAX)patch_jump(c,empty_b);
+    (void)sign;
+}
+
+static void emit_classify_input(CodeBuf*c) {
+    emit_u8(c,0x45);emit_u8(c,0x31);emit_u8(c,0xDB);
+    emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xC9);
+    emit_u8(c,0x4C);emit_u8(c,0x39);emit_u8(c,0xC9);
+    size_t empty=c->len;emit_u8(c,0x0F);emit_u8(c,0x83);emit_i32(c,0);
+    emit_u8(c,0x4C);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0x04);emit_u8(c,0x0E);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'-');
+    size_t check_plus=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    size_t skip_plus=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+    patch_jump(c,check_plus);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'+');
+    size_t not_plus=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    patch_jump(c,skip_plus);patch_jump(c,not_plus);
+    emit_u8(c,0x4C);emit_u8(c,0x39);emit_u8(c,0xC9);
+    size_t no_digits=c->len;emit_u8(c,0x0F);emit_u8(c,0x83);emit_i32(c,0);
+    size_t loop=c->len;
+    emit_u8(c,0x4C);emit_u8(c,0x39);emit_u8(c,0xC9);
+    size_t end_digits=c->len;emit_u8(c,0x0F);emit_u8(c,0x83);emit_i32(c,0);
+    emit_u8(c,0x4C);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0x04);emit_u8(c,0x0E);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'0');
+    size_t below=c->len;emit_u8(c,0x0F);emit_u8(c,0x82);emit_i32(c,0);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'9');
+    size_t above=c->len;emit_u8(c,0x0F);emit_u8(c,0x87);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(loop-(back+4)));
+    patch_jump(c,below);patch_jump(c,above);
+    emit_u8(c,0x41);emit_u8(c,0x80);emit_u8(c,0xF8);emit_u8(c,'\n');
+    size_t invalid_char=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    emit_u8(c,0x4C);emit_u8(c,0x39);emit_u8(c,0xC9);
+    size_t trailing_data=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    patch_jump(c,end_digits);
+    emit_u8(c,0x41);emit_u8(c,0xBB);emit_u32(c,1);
+    patch_jump(c,empty);patch_jump(c,no_digits);patch_jump(c,invalid_char);patch_jump(c,trailing_data);
+}
+
+static void emit_print_bytes(EmitCtx*x,const char*data,size_t len) {
+    if(!len)return;
+    Token text={.kind=TOK_STR,.start=data,.len=len};
+    emit_load_string(x,text);
+    emit_u8(x->cb,0xBF);emit_u32(x->cb,1);
+    emit_u8(x->cb,0xBA);emit_u32(x->cb,(uint32_t)len);
+    emit_u8(x->cb,0xB8);emit_u32(x->cb,1);
+    emit_u8(x->cb,0x0F);emit_u8(x->cb,0x05);
+}
+
+static void emit_print_cstring_rax(CodeBuf*c) {
+    emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC6);
+    emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xF6);
+    size_t null_string=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xD2);
+    size_t scan=c->len;
+    emit_u8(c,0x80);emit_u8(c,0x3C);emit_u8(c,0x16);emit_u8(c,0);
+    size_t end=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC2);
+    emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(scan-(back+4)));
+    patch_jump(c,end);
+    emit_u8(c,0xBF);emit_u32(c,1);
+    emit_u8(c,0xB8);emit_u32(c,1);
+    emit_u8(c,0x0F);emit_u8(c,0x05);
+    patch_jump(c,null_string);
+}
+
+static void emit_print_cstring(EmitCtx*x,Expr*e) {
+    emit_expr(x,e);emit_print_cstring_rax(x->cb);
+}
+
+static void emit_print_integer(EmitCtx*x,bool is_signed) {
+    CodeBuf*c=x->cb;
+    emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0xB5);emit_i32(c,-8160);
+    emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xC9);
+    emit_u8(c,0x45);emit_u8(c,0x31);emit_u8(c,0xD2);
+    if(is_signed){
+        emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+        size_t nonnegative=c->len;emit_u8(c,0x0F);emit_u8(c,0x89);emit_i32(c,0);
+        emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD8);
+        emit_u8(c,0x41);emit_u8(c,0xBA);emit_u32(c,1);
+        patch_jump(c,nonnegative);
+    }
+    size_t loop=c->len;
+    emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xD2);
+    emit_u8(c,0x41);emit_u8(c,0xB8);emit_u32(c,10);
+    emit_u8(c,0x49);emit_u8(c,0xF7);emit_u8(c,0xF0);
+    emit_u8(c,0x80);emit_u8(c,0xC2);emit_u8(c,'0');
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xCE);
+    emit_u8(c,0x88);emit_u8(c,0x16);
+    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+    emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+    size_t loop_done=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+    emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(loop-(back+4)));
+    patch_jump(c,loop_done);
+    if(is_signed){
+        emit_u8(c,0x4D);emit_u8(c,0x85);emit_u8(c,0xD2);
+        size_t no_sign=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+        emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xCE);
+        emit_u8(c,0xC6);emit_u8(c,0x06);emit_u8(c,'-');
+        emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xC1);
+        patch_jump(c,no_sign);
+    }
+    emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xCA);
+    emit_u8(c,0xBF);emit_u32(c,1);
+    emit_u8(c,0xB8);emit_u32(c,1);
+    emit_u8(c,0x0F);emit_u8(c,0x05);
+}
+
+static void emit_print_value(EmitCtx*x,Expr*e) {
+    if(e->kind==EXPR_CAST&&e->name.kind==TOK_STRING){
+        emit_print_value(x,e->lhs);return;
+    }
+    Token type=expr_type(x,e);
+    if(type.kind==TOK_INPUT_VALUE){
+        CodeBuf*c=x->cb;
+        emit_expr(x,e);emit_u8(c,0x49);emit_u8(c,0x89);emit_u8(c,0xC3);
+        emit_u8(c,0x49);emit_u8(c,0x83);emit_u8(c,0x3B);emit_u8(c,0);
+        size_t text_value=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+        emit_u8(c,0x49);emit_u8(c,0x8B);emit_u8(c,0x43);emit_u8(c,0x08);
+        emit_print_integer(x,true);
+        size_t done=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+        patch_jump(c,text_value);
+        emit_u8(c,0x49);emit_u8(c,0x8B);emit_u8(c,0x43);emit_u8(c,0x08);
+        emit_print_cstring_rax(c);
+        patch_jump(c,done);return;
+    }
+    if(type.kind==TOK_STRING){
+        if(e->kind==EXPR_STR){emit_print_bytes(x,e->name.start,e->name.len);return;}
+        emit_print_cstring(x,e);return;
+    }
+    if(type.kind==TOK_BOOL){
+        emit_expr(x,e);emit_u8(x->cb,0x48);emit_u8(x->cb,0x85);emit_u8(x->cb,0xC0);
+        size_t is_false=x->cb->len;emit_u8(x->cb,0x0F);emit_u8(x->cb,0x84);emit_i32(x->cb,0);
+        emit_print_bytes(x,"true",4);
+        size_t done=x->cb->len;emit_u8(x->cb,0xE9);emit_i32(x->cb,0);
+        patch_jump(x->cb,is_false);emit_print_bytes(x,"false",5);patch_jump(x->cb,done);return;
+    }
+    if(type.kind==TOK_DOUBLE){
+        fprintf(stderr,"line %zu: printing doubles is not supported yet; convert to int or use it in a cast\n",e->name.line);
+        exit(1);
+    }
+    if(type.kind==TOK_INT_TYPE||type.kind==TOK_U8||type.kind==TOK_U16||
+       type.kind==TOK_U32||type.kind==TOK_U64||type.kind==TOK_USIZE){
+        emit_expr(x,e);emit_print_integer(x,type.kind==TOK_INT_TYPE);return;
+    }
+    fprintf(stderr,"line %zu: print interpolation supports string, bool, and integer values\n",e->name.line);
+    exit(1);
+}
+
+static bool expression_has_assignment(Expr*e) {
+    if(!e)return false;
+    if(e->kind==EXPR_BIN&&
+       (e->op==TOK_EQ||e->op==TOK_PLUS_EQ||e->op==TOK_MINUS_EQ||e->op==TOK_STAR_EQ||
+        e->op==TOK_SLASH_EQ||e->op==TOK_PERCENT_EQ||e->op==TOK_AND_EQ||e->op==TOK_OR_EQ||
+        e->op==TOK_SHL_EQ||e->op==TOK_SHR_EQ))return true;
+    if(expression_has_assignment(e->lhs)||expression_has_assignment(e->rhs)||
+       expression_has_assignment(e->arg1)||expression_has_assignment(e->arg2))return true;
+    for(ExprList*a=e->args;a;a=a->next)if(expression_has_assignment(a->expr))return true;
+    return false;
+}
+
+static void emit_print_template(EmitCtx*x,Token text) {
+    size_t pos=0,chunk=0;
+    while(pos+1<text.len){
+        if(text.start[pos]!='$'||text.start[pos+1]!='{'){pos++;continue;}
+        emit_print_bytes(x,text.start+chunk,pos-chunk);
+        size_t name=pos+2,end=name;
+        while(end<text.len&&text.start[end]!='}')end++;
+        if(end==text.len||end==name){
+            fprintf(stderr,"line %zu: invalid string interpolation\n",x->function->name.line);exit(1);
+        }
+        size_t expr_len=end-name;
+        char*expr_src=(char*)arena_alloc(x->arena,expr_len+1);
+        memcpy(expr_src,text.start+name,expr_len);expr_src[expr_len]='\0';
+        Lexer parser={.arena=x->arena,.src=expr_src,.line=x->function->name.line};
+        lex_next(&parser);
+        Expr*value=parse_expr(x->arena,&parser);
+        if(parser.cur.kind!=TOK_EOF||expression_has_assignment(value)){
+            fprintf(stderr,"line %zu: interpolation requires a value expression\n",x->function->name.line);exit(1);
+        }
+        emit_print_value(x,value);
+        pos=end+1;chunk=pos;
+    }
+    emit_print_bytes(x,text.start+chunk,text.len-chunk);
+}
+
+static void emit_print_expr(EmitCtx*x,Expr*e) {
+    if(e&&e->kind==EXPR_STR)emit_print_template(x,e->name);
+    else emit_print_value(x,e);
+}
+
+static bool is_integer_type(TokenKind kind) {
+    return kind==TOK_INT_TYPE||kind==TOK_U8||kind==TOK_U16||kind==TOK_U32||
+           kind==TOK_U64||kind==TOK_USIZE;
+}
+
+static void emit_numeric_expr(EmitCtx*x,Expr*e) {
+    if(expr_type(x,e).kind!=TOK_INPUT_VALUE){
+        emit_expr(x,e);return;
+    }
+    CodeBuf*c=x->cb;
+    emit_expr(x,e);
+    emit_u8(c,0x49);emit_u8(c,0x89);emit_u8(c,0xC3);
+    emit_u8(c,0x49);emit_u8(c,0x83);emit_u8(c,0x3B);emit_u8(c,0);
+    size_t parse_text=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0x49);emit_u8(c,0x8B);emit_u8(c,0x43);emit_u8(c,0x08);
+    size_t done=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+    patch_jump(c,parse_text);
+    emit_u8(c,0x49);emit_u8(c,0x8B);emit_u8(c,0x73);emit_u8(c,0x08);
+    emit_parse_decimal(c,false);
+    patch_jump(c,done);
+}
+
+static void emit_cast_expr(EmitCtx*x,Expr*e) {
+    Token source=expr_type(x,e->lhs);
+    TokenKind target=e->name.kind;
+    bool source_integer=is_integer_type(source.kind)||source.kind==TOK_BOOL;
+    if(target==TOK_STRING){
+        if(source.kind!=TOK_STRING){
+            fprintf(stderr,"line %zu: string(value) is only a print conversion; use ${value} in a string literal elsewhere\n",e->name.line);
+            exit(1);
+        }
+        emit_expr(x,e->lhs);return;
+    }
+    if(target==TOK_BOOL){
+        if(source.kind==TOK_DOUBLE){
+            emit_expr(x,e->lhs);
+            emit_u8(x->cb,0x66);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x6E);emit_u8(x->cb,0xC0);
+            emit_u8(x->cb,0x66);emit_u8(x->cb,0x0F);emit_u8(x->cb,0xEF);emit_u8(x->cb,0xC9);
+            emit_u8(x->cb,0x66);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x2E);emit_u8(x->cb,0xC1);
+            emit_u8(x->cb,0x0F);emit_u8(x->cb,0x95);emit_u8(x->cb,0xC0);
+            emit_u8(x->cb,0x0F);emit_u8(x->cb,0x9A);emit_u8(x->cb,0xC2);
+            emit_u8(x->cb,0x08);emit_u8(x->cb,0xD0);
+            emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0xB6);emit_u8(x->cb,0xC0);return;
+        }
+        if(!source_integer){
+            fprintf(stderr,"line %zu: bool(value) requires a numeric or boolean value\n",e->name.line);exit(1);
+        }
+        emit_expr(x,e->lhs);
+        emit_u8(x->cb,0x48);emit_u8(x->cb,0x85);emit_u8(x->cb,0xC0);
+        emit_u8(x->cb,0x0F);emit_u8(x->cb,0x95);emit_u8(x->cb,0xC0);
+        emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0xB6);emit_u8(x->cb,0xC0);return;
+    }
+    if(target==TOK_DOUBLE){
+        if(source.kind==TOK_DOUBLE){emit_expr(x,e->lhs);return;}
+        if(!source_integer){
+            fprintf(stderr,"line %zu: double(value) requires a numeric or boolean value\n",e->name.line);exit(1);
+        }
+        emit_expr(x,e->lhs);
+        if(source.kind==TOK_U64||source.kind==TOK_USIZE){
+            emit_u8(x->cb,0x48);emit_u8(x->cb,0x85);emit_u8(x->cb,0xC0);
+            size_t nonnegative=x->cb->len;emit_u8(x->cb,0x0F);emit_u8(x->cb,0x89);emit_i32(x->cb,0);
+            emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0xBA);emit_u8(x->cb,0xF8);emit_u8(x->cb,63);
+            emit_u8(x->cb,0xF2);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x2A);emit_u8(x->cb,0xC0);
+            emit_u8(x->cb,0x48);emit_u8(x->cb,0xBA);emit_u64(x->cb,UINT64_C(0x43E0000000000000));
+            emit_u8(x->cb,0x66);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x6E);emit_u8(x->cb,0xCA);
+            emit_u8(x->cb,0xF2);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x58);emit_u8(x->cb,0xC1);
+            size_t done=x->cb->len;emit_u8(x->cb,0xE9);emit_i32(x->cb,0);
+            patch_jump(x->cb,nonnegative);
+            emit_u8(x->cb,0xF2);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x2A);emit_u8(x->cb,0xC0);
+            patch_jump(x->cb,done);
+        }else{
+            emit_u8(x->cb,0xF2);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x2A);emit_u8(x->cb,0xC0);
+        }
+        emit_u8(x->cb,0x66);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x7E);emit_u8(x->cb,0xC0);return;
+    }
+    if(is_integer_type(target)){
+        if(source.kind==TOK_INPUT_VALUE){
+            emit_numeric_expr(x,e->lhs);
+        }else if(source.kind==TOK_STRING){
+            emit_expr(x,e->lhs);emit_u8(x->cb,0x48);emit_u8(x->cb,0x89);emit_u8(x->cb,0xC6);
+            emit_parse_decimal(x->cb,false);
+        }else if(source.kind==TOK_DOUBLE){
+            emit_expr(x,e->lhs);
+            emit_u8(x->cb,0x66);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x6E);emit_u8(x->cb,0xC0);
+            emit_u8(x->cb,0xF2);emit_u8(x->cb,0x48);emit_u8(x->cb,0x0F);emit_u8(x->cb,0x2C);emit_u8(x->cb,0xC0);
+        }else if(source_integer)emit_expr(x,e->lhs);
+        else{
+            fprintf(stderr,"line %zu: integer conversion requires an integer, double, boolean, or decimal string\n",e->name.line);exit(1);
+        }
+        if(target==TOK_U8){emit_u8(x->cb,0x25);emit_u32(x->cb,0xFF);}
+        else if(target==TOK_U16){emit_u8(x->cb,0x25);emit_u32(x->cb,0xFFFF);}
+        else if(target==TOK_U32){emit_u8(x->cb,0x89);emit_u8(x->cb,0xC0);}
+        return;
+    }
+    fprintf(stderr,"line %zu: unsupported type conversion\n",e->name.line);exit(1);
+}
+
+static void emit_arg_register_pop(CodeBuf*cb,size_t index) {
+    static const uint8_t pops[]={0x5F,0x5E,0x5A,0x59};
+    if(index<4)emit_u8(cb,pops[index]);
+    else{emit_u8(cb,0x41);emit_u8(cb,index==4?0x58:0x59);}
+}
+
+static void emit_call_arguments(EmitCtx*x,Function*f,ExprList*actuals,
+                                Expr*receiver,bool has_receiver,bool receiver_in_rax) {
+    CodeBuf*cb=x->cb;size_t count=0;
+    for(Param*p=f->params;p;p=p->next)count++;
+    if(count>(f->owner?5u:6u)){fprintf(stderr,"line %zu: function has too many parameters for the native ABI\n",f->name.line);exit(1);}
+    if(has_receiver){
+        if(!receiver_in_rax)emit_expr(x,receiver);
+        emit_u8(cb,0x50);
+    }
+    Expr*values[6]={0};ExprList*a=actuals;Param*p=f->params;size_t i=0;
+    for(;p;p=p->next,i++){
+        values[i]=a?a->expr:p->def;
+        if(!values[i]){fprintf(stderr,"line %zu: missing argument for parameter '%.*s'\n",f->name.line,(int)p->name.len,p->name.start);exit(1);}
+        if(a)a=a->next;
+    }
+    if(a){fprintf(stderr,"line %zu: too many function arguments\n",f->name.line);exit(1);}
+    for(i=0;i<count;i++){emit_expr(x,values[i]);emit_u8(cb,0x50);}
+    for(i=count;i>0;i--)emit_arg_register_pop(cb,i-1+(has_receiver?1:0));
+    if(has_receiver)emit_arg_register_pop(cb,0);
+}
+
+static bool class_has_constructor(Program*p,Class*c) {
+    for(Function*f=p->functions;f;f=f->next)if(f->owner==c&&f->is_constructor)return true;
+    return false;
+}
+
+static bool class_has_destructor(Program*p,Class*c) {
+    for(Class*runtime=p->classes;runtime;runtime=runtime->next){
+        if(!is_subclass(runtime,c))continue;
+        for(Class*k=runtime;k;k=k->base){
+            if(k->destructor)return true;
+            if(k==c)break;
+        }
+    }
+    return false;
+}
+
+static void emit_ctor_call(EmitCtx*x,Class*c,ExprList*args) {
+    Function*ctor=resolve_overload(x,c,c->name,args,false,false,true);
+    if(ctor){
+        if(!can_access(ctor->access,ctor->owner,x)){
+            fprintf(stderr,"line %zu: constructor for '%.*s' is not accessible here\n",ctor->name.line,(int)c->name.len,c->name.start);exit(1);
+        }
+        emit_u8(x->cb,0x50);emit_call_arguments(x,ctor,args,NULL,true,true);
+        emit_call_fixup(x,ctor);emit_u8(x->cb,0x58);return;
+    }
+    if(expr_list_count(args)){
+        fprintf(stderr,"line %zu: no matching constructor overload for '%.*s'\n",c->name.line,(int)c->name.len,c->name.start);exit(1);
+    }
+    if(class_has_constructor(x->program,c)){
+        fprintf(stderr,"line %zu: no default constructor overload for '%.*s'\n",c->name.line,(int)c->name.len,c->name.start);exit(1);
+    }
+    if(c->base)emit_ctor_call(x,c->base,NULL);
+}
+
+static void emit_object_header(CodeBuf*cb,Class*c) {
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x00);emit_u32(cb,c->type_id);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x40);emit_u8(cb,0x08);emit_u32(cb,(uint32_t)class_size(c));
+}
+
+static void emit_new_object(EmitCtx*x,Expr*e) {
+    Class*c=class_find(x->program,e->name);
+    if(!c){fprintf(stderr,"line %zu: unknown class\n",e->name.line);exit(1);}
+    emit_mmap(x->cb,class_size(c));
+    emit_object_header(x->cb,c);
+    emit_ctor_call(x,c,e->args);
+}
+
+static void emit_resize_array(EmitCtx*,Expr*);
+static void emit_destroy_pointer(EmitCtx*,Class*);
+
+static Function *find_method_signature(Program*p,Class*c,Function*signature) {
+    for(Function*f=p->functions;f;f=f->next)
+        if(f->owner==c&&!f->is_constructor&&!f->is_destructor&&
+           same_token(f->name,signature->name)&&params_same(f->params,signature->params))return f;
+    return NULL;
+}
+
+static Function *effective_method(Program*p,Class*c,Class*stop,Function*signature) {
+    for(Class*scope=c;scope;scope=scope->base){
+        Function*f=find_method_signature(p,scope,signature);
+        if(f)return f;
+        if(scope==stop)break;
+    }
+    return NULL;
+}
+
+static void emit_dynamic_method_call(EmitCtx*x,Function*m,Class*static_class) {
+    CodeBuf*cb=x->cb;size_t branch_patches[128],branch_count=0;Function*targets[128];
+    for(Class*c=x->program->classes;c;c=c->next){
+        if(c==static_class||!is_subclass(c,static_class))continue;
+        Function*override=effective_method(x->program,c,static_class,m);
+        if(!override||override==m)continue;
+        if(branch_count>=128){fprintf(stderr,"error: too many method overrides\n");exit(1);}
+        emit_u8(cb,0x48);emit_u8(cb,0x81);emit_u8(cb,0x3F);emit_u32(cb,c->type_id);
+        branch_patches[branch_count]=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x84);emit_i32(cb,0);
+        targets[branch_count++]=override;
+    }
+    emit_call_fixup(x,m);size_t end_jump=cb->len;emit_u8(cb,0xE9);emit_i32(cb,0);
+    for(size_t i=0;i<branch_count;i++){
+        patch_jump(cb,branch_patches[i]);emit_call_fixup(x,targets[i]);
+        size_t jump=cb->len;emit_u8(cb,0xE9);emit_i32(cb,0);patch_jump(cb,jump);
+    }
+    patch_jump(cb,end_jump);
+}
+
+static void emit_method_call(EmitCtx*x,Expr*e) {
+    bool super_call=e->lhs&&e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER;
+    Class*c=super_call?(x->current_class?x->current_class->base:NULL):
+                        class_find(x->program,expr_type(x,e->lhs));
+    if(e->name.len==6&&memcmp(e->name.start,"resize",6)==0){
+        VSym*array=e->lhs&&e->lhs->kind==EXPR_VAR?sym_find(x->st,e->lhs->name):NULL;
+        if(!array||!array->is_array){
+            fprintf(stderr,"line %zu: resize applies only to object arrays\n",e->name.line);exit(1);
+        }
+        if(expr_list_count(e->args)!=1){fprintf(stderr,"line %zu: resize expects one size argument\n",e->name.line);exit(1);}
+        emit_resize_array(x,e);return;
+    }
+    Function*m=resolve_overload(x,c,e->name,e->args,false,true,false);
+    if(!m){fprintf(stderr,"line %zu: unknown method or no matching overload\n",e->name.line);exit(1);}
+    if(!can_access(m->access,m->owner,x)){
+        fprintf(stderr,"line %zu: method '%.*s' is not accessible here\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
+    }
+    Expr this_expr={.kind=EXPR_VAR,.name={.kind=TOK_THIS,.start="this",.len=4,.line=e->name.line}};
+    Expr*receiver=super_call?&this_expr:e->lhs;
+    emit_call_arguments(x,m,e->args,receiver,true,false);
+    if(super_call||m->access==ACCESS_PRIVATE)emit_call_fixup(x,m);
+    else emit_dynamic_method_call(x,m,c);
+}
+
+static void emit_index_address(EmitCtx*x,Expr*e) {
+    Class*c=expr_class(x,e->lhs);
+    if(!c){fprintf(stderr,"line %zu: indexing requires a class array\n",e->name.line);exit(1);}
+    emit_expr(x,e->rhs);emit_u8(x->cb,0x50);
+    emit_expr(x,e->lhs);
+    emit_u8(x->cb,0x59); /* index -> rcx */
+    emit_u8(x->cb,0x48);emit_u8(x->cb,0x69);emit_u8(x->cb,0xC9);emit_u32(x->cb,(uint32_t)class_size(c));
+    emit_u8(x->cb,0x48);emit_u8(x->cb,0x01);emit_u8(x->cb,0xC8);
+}
+
+static void emit_expr(EmitCtx*x,Expr*e) {
+    if(!e){emit_u8(x->cb,0x31);emit_u8(x->cb,0xC0);return;}
+    CodeBuf*c=x->cb;
+    switch(e->kind){
+        case EXPR_INT:emit_u8(c,0x48);emit_u8(c,0xB8);emit_u64(c,e->val);break;
+        case EXPR_FLOAT:{uint64_t bits=0;memcpy(&bits,&e->fval,sizeof(double));emit_u8(c,0x48);emit_u8(c,0xB8);emit_u64(c,bits);break;}
+        case EXPR_BOOL:emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0xC0);emit_u32(c,(uint32_t)e->val);break;
+        case EXPR_NULL:emit_u8(c,0x31);emit_u8(c,0xC0);break;
+        case EXPR_STR:
+            emit_load_string(x,e->name);
+            emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xF0);
+            break;
+        case EXPR_VAR:{
+            VSym*s=sym_find(x->st,e->name);if(!s){fprintf(stderr,"line %zu: undefined variable\n",e->name.line);exit(1);}
+            emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x85);emit_i32(c,-s->off);break;
+        }
+        case EXPR_MEMBER:{
+            Field*f=field_find_for_expr(x,e->lhs,e->name);
+            if(!f){fprintf(stderr,"line %zu: unknown field\n",e->name.line);exit(1);}
+            check_field_access(x,f,e->name);
+            emit_expr(x,e->lhs);
+            if(f->struct_type){
+                emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0x80);emit_i32(c,(int32_t)f->offset);
+            }else{
+                emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x80);emit_i32(c,(int32_t)f->offset);
+            }
+            break;
+        }
+        case EXPR_INDEX:
+            emit_index_address(x,e);break;
+        case EXPR_NEW_OBJECT:
+            emit_new_object(x,e);break;
+        case EXPR_NEW_ARRAY:
+            fprintf(stderr,"line %zu: object arrays can only be initialized in a variable declaration\n",e->name.line);exit(1);
+        case EXPR_UNARY:
+            emit_numeric_expr(x,e->lhs);
+            if(e->op==TOK_MINUS){emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD8);}
+            else if(e->op==TOK_BANG){emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);emit_u8(c,0x0F);emit_u8(c,0x94);emit_u8(c,0xC0);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0xC0);}
+            else if(e->op==TOK_TILDE){emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD0);}
+            else if(e->op==TOK_INC||e->op==TOK_DEC){
+                /* postfix increment/decrement: update only if lhs is variable */
+                if(e->lhs->kind==EXPR_VAR){
+                    VSym*s=sym_find(x->st,e->lhs->name);emit_u8(c,0x48);emit_u8(c,0xFF);
+                    emit_u8(c,(uint8_t)(e->op==TOK_INC?0x85:0x8D));emit_i32(c,-s->off);
+                }
+            }break;
+        case EXPR_ABS:
+            emit_numeric_expr(x,e->lhs);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+            size_t skip=c->len;emit_u8(c,0x0F);emit_u8(c,0x89);emit_i32(c,0);
+            emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD8);patch_jump(c,skip);break;
+        case EXPR_INPUT:{
+            if(e->lhs)emit_print_expr(x,e->lhs);
+            int32_t buffer_off=input_temp_offset(x,e),box_off=buffer_off+80;
+            emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0xB5);emit_i32(c,-buffer_off);
+            emit_u8(c,0x31);emit_u8(c,0xC0);
+            emit_u8(c,0x31);emit_u8(c,0xFF);
+            emit_u8(c,0xBA);emit_u32(c,64);
+            emit_u8(c,0x0F);emit_u8(c,0x05);
+            emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+            size_t no_input=c->len;emit_u8(c,0x0F);emit_u8(c,0x8E);emit_i32(c,0);
+            emit_u8(c,0x49);emit_u8(c,0x89);emit_u8(c,0xC1);
+            emit_u8(c,0xC6);emit_u8(c,0x04);emit_u8(c,0x06);emit_u8(c,0);
+            emit_classify_input(c);
+            emit_u8(c,0x45);emit_u8(c,0x85);emit_u8(c,0xDB);
+            size_t as_string=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+            emit_parse_decimal(c,true);
+            emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0x85);emit_i32(c,-box_off);emit_u32(c,0);
+            emit_store_rax_rbp(c,box_off-8);
+            size_t numeric_done=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+            patch_jump(c,as_string);
+            emit_u8(c,0x4D);emit_u8(c,0x85);emit_u8(c,0xC9);
+            size_t no_trim_a=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+            emit_u8(c,0x49);emit_u8(c,0xFF);emit_u8(c,0xC9);
+            emit_u8(c,0x4A);emit_u8(c,0x80);emit_u8(c,0x3C);emit_u8(c,0x0E);emit_u8(c,'\n');
+            size_t no_trim_b=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+            emit_u8(c,0x4A);emit_u8(c,0xC6);emit_u8(c,0x04);emit_u8(c,0x0E);emit_u8(c,0);
+            emit_u8(c,0x4D);emit_u8(c,0x85);emit_u8(c,0xC9);
+            size_t no_trim_c=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+            emit_u8(c,0x49);emit_u8(c,0xFF);emit_u8(c,0xC9);
+            emit_u8(c,0x4A);emit_u8(c,0x80);emit_u8(c,0x3C);emit_u8(c,0x0E);emit_u8(c,'\r');
+            size_t no_trim_d=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+            emit_u8(c,0x4A);emit_u8(c,0xC6);emit_u8(c,0x04);emit_u8(c,0x0E);emit_u8(c,0);
+            patch_jump(c,no_trim_a);patch_jump(c,no_trim_b);
+            patch_jump(c,no_trim_c);patch_jump(c,no_trim_d);
+            emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0x85);emit_i32(c,-buffer_off);
+            emit_store_rax_rbp(c,box_off-8);
+            emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0x85);emit_i32(c,-box_off);emit_u32(c,1);
+            size_t string_done=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+            patch_jump(c,no_input);
+            emit_u8(c,0xC6);emit_u8(c,0x06);emit_u8(c,0);
+            emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0x85);emit_i32(c,-buffer_off);
+            emit_store_rax_rbp(c,box_off-8);
+            emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0x85);emit_i32(c,-box_off);emit_u32(c,1);
+            patch_jump(c,numeric_done);patch_jump(c,string_done);
+            emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0x85);emit_i32(c,-box_off);
+            break;
+        }
+        case EXPR_CAST:emit_cast_expr(x,e);break;
+        case EXPR_CALL:
+            if(e->lhs){emit_method_call(x,e);break;}
+            if(tok_eq(e->name,"print")){
+                if(expr_list_count(e->args)!=1){fprintf(stderr,"line %zu: print expects one argument\n",e->name.line);exit(1);}
+                emit_print_expr(x,e->arg1);break;
+            }
+            if(e->name.kind==TOK_SUPER){
+                fprintf(stderr,"line %zu: super constructor calls are only valid as the first statement of a constructor\n",e->name.line);exit(1);
+            }
+            {
+                Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false);
+                if(!f){fprintf(stderr,"line %zu: no matching function overload for '%.*s'\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
+                emit_call_arguments(x,f,e->args,NULL,false,false);emit_call_fixup(x,f);
+            }break;
+        case EXPR_BIN:{
+            if(e->op==TOK_AND_AND||e->op==TOK_OR_OR){
+                emit_numeric_expr(x,e->lhs);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+                size_t short_circuit=c->len;
+                emit_u8(c,0x0F);emit_u8(c,e->op==TOK_AND_AND?0x84:0x85);emit_i32(c,0);
+                emit_numeric_expr(x,e->rhs);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+                emit_u8(c,0x0F);emit_u8(c,0x95);emit_u8(c,0xC0);
+                emit_u8(c,0x48);emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0xC0);
+                size_t done=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+                patch_jump(c,short_circuit);
+                if(e->op==TOK_AND_AND){
+                    emit_u8(c,0x31);emit_u8(c,0xC0);
+                }else{
+                    emit_u8(c,0xB8);emit_u32(c,1);
+                }
+                patch_jump(c,done);
+                break;
+            }
+            emit_numeric_expr(x,e->lhs);emit_u8(c,0x50);
+            emit_numeric_expr(x,e->rhs);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1);emit_u8(c,0x58);
+            if(e->op==TOK_PLUS){emit_u8(c,0x48);emit_u8(c,0x01);emit_u8(c,0xC8);}
+            else if(e->op==TOK_MINUS){emit_u8(c,0x48);emit_u8(c,0x29);emit_u8(c,0xC8);}
+            else if(e->op==TOK_STAR){emit_u8(c,0x48);emit_u8(c,0x0F);emit_u8(c,0xAF);emit_u8(c,0xC1);}
+            else if(e->op==TOK_SLASH||e->op==TOK_PERCENT){emit_u8(c,0x48);emit_u8(c,0x99);emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xF9);if(e->op==TOK_PERCENT){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xD0);}}
+            else if(e->op==TOK_AND){emit_u8(c,0x48);emit_u8(c,0x21);emit_u8(c,0xC8);}
+            else if(e->op==TOK_BAR){emit_u8(c,0x48);emit_u8(c,0x09);emit_u8(c,0xC8);}
+            else if(e->op==TOK_XOR){emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xC8);}
+            else if(e->op==TOK_SHL){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xCA);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xD1);emit_u8(c,0x48);emit_u8(c,0xD3);emit_u8(c,0xE0);}
+            else if(e->op==TOK_SHR){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xCA);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xD1);emit_u8(c,0x48);emit_u8(c,0xD3);emit_u8(c,0xF8);}
+            else if(e->op==TOK_CARET){
+                /* rax=lhs, rcx=rhs, x86 inline repeated multiply */
+                emit_u8(c,0x49);emit_u8(c,0x89);emit_u8(c,0xC0); /* r8 = lhs */
+                emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xCA); /* rdx = rhs */
+                emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0xC0);emit_u32(c,1); /* rax=1 */
+                size_t loop_pos=c->len;
+                emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xD2);
+                size_t end=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+                emit_u8(c,0x49);emit_u8(c,0x0F);emit_u8(c,0xAF);emit_u8(c,0xC0); /* imul rax,r8 */
+                emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0xCA);
+                emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(loop_pos-(back+4)));
+                patch_jump(c,end);
+            }
+            else if(e->op==TOK_EQEQ||e->op==TOK_NE||e->op==TOK_LT||e->op==TOK_LE||e->op==TOK_GT||e->op==TOK_GE){
+                emit_u8(c,0x48);emit_u8(c,0x39);emit_u8(c,0xC8);
+                uint8_t set=e->op==TOK_EQEQ?0x94:e->op==TOK_NE?0x95:e->op==TOK_LT?0x9C:e->op==TOK_LE?0x9E:e->op==TOK_GT?0x9F:0x9D;
+                emit_u8(c,0x0F);emit_u8(c,set);emit_u8(c,0xC0);
+                emit_u8(c,0x0F);emit_u8(c,0xB6);emit_u8(c,0xC0);
+            }
+            else if(e->op>=TOK_PLUS_EQ&&e->op<=TOK_SHR_EQ){
+                TokenKind base=e->op==TOK_PLUS_EQ?TOK_PLUS:e->op==TOK_MINUS_EQ?TOK_MINUS:e->op==TOK_STAR_EQ?TOK_STAR:e->op==TOK_SLASH_EQ?TOK_SLASH:e->op==TOK_PERCENT_EQ?TOK_PERCENT:e->op==TOK_AND_EQ?TOK_AND:e->op==TOK_OR_EQ?TOK_BAR:TOK_SHL;
+                (void)base;
+            }
+            break;
+        }
+    }
+}
+
+static void emit_store_rax_rbp(CodeBuf*c,int32_t off) {
+    emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-off);
+}
+static void emit_load_rax_rbp(CodeBuf*c,int32_t off) {
+    emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x85);emit_i32(c,-off);
+}
+static void emit_mmap_rsi(CodeBuf*c) {
+    emit_u8(c,0xB8);emit_u32(c,9);
+    emit_u8(c,0x31);emit_u8(c,0xFF);
+    emit_u8(c,0xBA);emit_u32(c,3);
+    emit_u8(c,0x41);emit_u8(c,0xBA);emit_u32(c,0x22);
+    emit_u8(c,0x49);emit_u8(c,0xC7);emit_u8(c,0xC0);emit_u32(c,UINT32_MAX);
+    emit_u8(c,0x45);emit_u8(c,0x31);emit_u8(c,0xC9);
+    emit_u8(c,0x0F);emit_u8(c,0x05);
+}
+static void emit_array_allocation_size(EmitCtx*x,Expr*size_expr,Class*c,int32_t len_off) {
+    CodeBuf*cb=x->cb;
+    emit_expr(x,size_expr);emit_store_rax_rbp(cb,len_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)class_size(c));
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    size_t nonzero=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x85);emit_i32(cb,0);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,1);
+    patch_jump(cb,nonzero);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC6);
+    emit_mmap_rsi(cb);
+}
+static void emit_array_init_loop(EmitCtx*x,Class*c,VSym*v,int32_t base_off,int32_t limit_off,int32_t start_off) {
+    CodeBuf*cb=x->cb;
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_ARRAY_INDEX);emit_u32(cb,0);
+    if(start_off){emit_load_rax_rbp(cb,start_off);emit_store_rax_rbp(cb,SCRATCH_ARRAY_INDEX);}
+    size_t loop=cb->len;
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,limit_off);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t done=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x8D);emit_i32(cb,0);
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)class_size(c));
+    emit_u8(cb,0x50);emit_load_rax_rbp(cb,base_off);emit_u8(cb,0x59);
+    emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC8);
+    emit_object_header(cb,c);
+    emit_ctor_call(x,c,NULL);
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+    emit_store_rax_rbp(cb,SCRATCH_ARRAY_INDEX);
+    emit_u8(cb,0xE9);size_t back=cb->len;emit_i32(cb,(int32_t)(loop-(back+4)));
+    patch_jump(cb,done);
+    (void)v;
+}
+
+static void emit_array_init(EmitCtx*x,Expr*e,VSym*v) {
+    Class*c=class_find(x->program,e->name);
+    if(!c){fprintf(stderr,"line %zu: unknown array element class\n",e->name.line);exit(1);}
+    emit_array_allocation_size(x,e->lhs,c,v->len_off);
+    emit_store_rax_rbp(x->cb,v->off);
+    emit_array_init_loop(x,c,v,v->off,v->len_off,0);
+}
+
+static void emit_unmap_array(EmitCtx*,int32_t,int32_t,Class*);
+
+static void emit_resize_array(EmitCtx*x,Expr*e) {
+    VSym*v=sym_find(x->st,e->lhs->name);Class*c=v?class_find(x->program,v->type):NULL;
+    if(!v||!c){fprintf(stderr,"line %zu: resize receiver is not a class array\n",e->name.line);exit(1);}
+    CodeBuf*cb=x->cb;size_t object_size=class_size(c);
+    emit_expr(x,e->arg1);emit_store_rax_rbp(cb,SCRATCH_ARRAY_NEWLEN);
+    emit_load_rax_rbp(cb,v->len_off);emit_store_rax_rbp(cb,SCRATCH_ARRAY_OLDLEN);
+    emit_load_rax_rbp(cb,v->off);emit_store_rax_rbp(cb,SCRATCH_ARRAY_PTR);
+
+    size_t shrink_skip=0;
+    if(class_has_destructor(x->program,c)){
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_NEWLEN);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_OLDLEN);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        shrink_skip=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x8D);emit_i32(cb,0);
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_NEWLEN);emit_store_rax_rbp(cb,SCRATCH_ARRAY_INDEX);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_OLDLEN);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t done=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x8D);emit_i32(cb,0);
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)object_size);
+        emit_u8(cb,0x50);emit_load_rax_rbp(cb,SCRATCH_ARRAY_PTR);emit_u8(cb,0x59);
+        emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC8);emit_u8(cb,0x50);emit_u8(cb,0x5F);
+        emit_destroy_pointer(x,c);
+        emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+        emit_store_rax_rbp(cb,SCRATCH_ARRAY_INDEX);
+        emit_u8(cb,0xE9);size_t back=cb->len;emit_i32(cb,(int32_t)(loop-(back+4)));
+        patch_jump(cb,done);patch_jump(cb,shrink_skip);
+    }
+
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_NEWLEN);
+    emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)object_size);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    size_t nonzero=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x85);emit_i32(cb,0);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,1);
+    patch_jump(cb,nonzero);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC6);emit_mmap_rsi(cb);
+    emit_store_rax_rbp(cb,SCRATCH_ARRAY_NEWBASE);
+
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_NEWLEN);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_OLDLEN);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t use_new=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x8E);emit_i32(cb,0);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC8);
+    size_t count_ready=cb->len;patch_jump(cb,use_new);
+    emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)(object_size/8));
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1); /* rcx = qword count */
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0xBD);emit_i32(cb,-SCRATCH_ARRAY_NEWBASE); /* rdi=new base */
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0xB5);emit_i32(cb,-SCRATCH_ARRAY_PTR); /* rsi=old base */
+    emit_u8(cb,0xFC);emit_u8(cb,0xF3);emit_u8(cb,0x48);emit_u8(cb,0xA5);
+    (void)count_ready;
+
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_NEWBASE);emit_store_rax_rbp(cb,v->off);
+    emit_load_rax_rbp(cb,SCRATCH_ARRAY_NEWLEN);emit_store_rax_rbp(cb,v->len_off);
+    emit_array_init_loop(x,c,v,SCRATCH_ARRAY_NEWBASE,SCRATCH_ARRAY_NEWLEN,SCRATCH_ARRAY_OLDLEN);
+    emit_unmap_array(x,SCRATCH_ARRAY_PTR,SCRATCH_ARRAY_OLDLEN,c);
+}
+
+static void emit_destroy_pointer(EmitCtx*x,Class*c) {
+    if(!c||!class_has_destructor(x->program,c))return;
+    CodeBuf*cb=x->cb;size_t branches[128],count=0;Class*runtime[128];
+    emit_store_rax_rbp(cb,SCRATCH_DTOR_PTR);
+    for(Class*k=x->program->classes;k;k=k->next){
+        if(!is_subclass(k,c))continue;
+        if(count>=128){fprintf(stderr,"error: too many runtime classes for destructor dispatch\n");exit(1);}
+        emit_load_rax_rbp(cb,SCRATCH_DTOR_PTR);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
+        emit_u8(cb,0x48);emit_u8(cb,0x81);emit_u8(cb,0x3F);emit_u32(cb,k->type_id);
+        branches[count]=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x84);emit_i32(cb,0);
+        runtime[count++]=k;
+    }
+    size_t done=cb->len;emit_u8(cb,0xE9);emit_i32(cb,0);
+    for(size_t i=0;i<count;i++){
+        patch_jump(cb,branches[i]);
+        for(Class*k=runtime[i];k;k=k->base){
+            if(k->destructor){
+                emit_load_rax_rbp(cb,SCRATCH_DTOR_PTR);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
+                emit_call_fixup(x,k->destructor);
+            }
+        }
+        size_t jump=cb->len;emit_u8(cb,0xE9);emit_i32(cb,0);patch_jump(cb,jump);
+    }
+    patch_jump(cb,done);
+}
+
+static void emit_unmap_array(EmitCtx*x,int32_t ptr_off,int32_t len_off,Class*c) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,len_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)class_size(c));
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    size_t nonzero=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x85);emit_i32(cb,0);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,1);
+    patch_jump(cb,nonzero);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC6);
+    emit_load_rax_rbp(cb,ptr_off);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
+    emit_u8(cb,0xB8);emit_u32(cb,11);emit_u8(cb,0x0F);emit_u8(cb,0x05);
+}
+
+static void emit_unmap_object(EmitCtx*x,int32_t ptr_off,Class*c) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,ptr_off);emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    size_t null_object=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x84);emit_i32(cb,0);
+    emit_load_rax_rbp(cb,ptr_off);emit_destroy_pointer(x,c);
+    emit_load_rax_rbp(cb,ptr_off);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x77);emit_u8(cb,0x08);
+    emit_u8(cb,0xB8);emit_u32(cb,11);emit_u8(cb,0x0F);emit_u8(cb,0x05);
+    patch_jump(cb,null_object);
+}
+
+static void emit_cleanup_locals(EmitCtx*x,bool preserve_rax) {
+    CodeBuf*cb=x->cb;if(preserve_rax)emit_store_rax_rbp(cb,SCRATCH_RET);
+    for(size_t si=x->st->count;si>0;si--){
+        VSym*v=&x->st->items[si-1];
+        if(!v->is_owned)continue;
+        Class*c=v->type.start?class_find(x->program,v->type):NULL;
+        if(!c)continue;
+        if(v->is_array){
+            if(class_has_destructor(x->program,c)){
+                emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_ARRAY_INDEX);emit_u32(cb,0);
+                size_t loop=cb->len;
+                emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x50);emit_load_rax_rbp(cb,v->len_off);
+                emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+                size_t done=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x8D);emit_i32(cb,0);
+                emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)class_size(c));
+                emit_u8(cb,0x50);emit_load_rax_rbp(cb,v->off);emit_u8(cb,0x59);emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC8);
+                emit_destroy_pointer(x,c);
+                emit_load_rax_rbp(cb,SCRATCH_ARRAY_INDEX);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);emit_store_rax_rbp(cb,SCRATCH_ARRAY_INDEX);
+                emit_u8(cb,0xE9);size_t back=cb->len;emit_i32(cb,(int32_t)(loop-(back+4)));patch_jump(cb,done);
+            }
+            emit_unmap_array(x,v->off,v->len_off,c);
+        }else if(v->is_object)emit_unmap_object(x,v->off,c);
+    }
+    if(preserve_rax)emit_load_rax_rbp(cb,SCRATCH_RET);
+}
+
+static void emit_store_target(EmitCtx*x,Expr*target) {
+    CodeBuf*cb=x->cb;
+    if(target->kind==EXPR_VAR){
+        VSym*v=sym_find(x->st,target->name);
+        if(!v){fprintf(stderr,"line %zu: undefined variable\n",target->name.line);exit(1);}
+        emit_store_rax_rbp(cb,v->off);return;
+    }
+    if(target->kind==EXPR_MEMBER){
+        Field*f=field_find_for_expr(x,target->lhs,target->name);
+        if(!f){fprintf(stderr,"line %zu: unknown field\n",target->name.line);exit(1);}
+        check_field_access(x,f,target->name);
+        if(f->struct_type){
+            fprintf(stderr,"line %zu: whole-struct assignment is not supported; assign its fields individually\n",target->name.line);exit(1);
+        }
+        emit_u8(cb,0x50);emit_expr(x,target->lhs);emit_u8(cb,0x59);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x88);emit_i32(cb,(int32_t)f->offset);return;
+    }
+    if(target->kind==EXPR_INDEX){
+        emit_u8(cb,0x50);emit_index_address(x,target);emit_u8(cb,0x59);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x08);return;
+    }
+    fprintf(stderr,"line %zu: invalid assignment target\n",target->name.line);exit(1);
+}
+
+static void emit_compound_op(CodeBuf*cb,TokenKind op) {
+    if(op==TOK_PLUS_EQ){emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC8);}
+    else if(op==TOK_MINUS_EQ){emit_u8(cb,0x48);emit_u8(cb,0x29);emit_u8(cb,0xC8);}
+    else if(op==TOK_STAR_EQ){emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);}
+    else if(op==TOK_SLASH_EQ||op==TOK_PERCENT_EQ){
+        emit_u8(cb,0x48);emit_u8(cb,0x99);emit_u8(cb,0x48);emit_u8(cb,0xF7);emit_u8(cb,0xF9);
+        if(op==TOK_PERCENT_EQ){emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xD0);}
+    }else if(op==TOK_SHL_EQ){emit_u8(cb,0x48);emit_u8(cb,0xD3);emit_u8(cb,0xE0);}
+    else if(op==TOK_SHR_EQ){emit_u8(cb,0x48);emit_u8(cb,0xD3);emit_u8(cb,0xF8);}
+    else if(op==TOK_AND_EQ){emit_u8(cb,0x48);emit_u8(cb,0x21);emit_u8(cb,0xC8);}
+    else if(op==TOK_OR_EQ){emit_u8(cb,0x48);emit_u8(cb,0x09);emit_u8(cb,0xC8);}
+}
+
+static bool is_super_constructor_stmt(Stmt*s) {
+    return s&&s->kind==STMT_EXPR&&s->expr&&s->expr->kind==EXPR_CALL&&
+           !s->expr->lhs&&s->expr->name.kind==TOK_SUPER;
+}
+
+static void emit_super_constructor(EmitCtx*x,ExprList*args) {
+    if(!x->function->is_constructor||!x->current_class||!x->current_class->base){
+        fprintf(stderr,"line %zu: super(...) is only valid in a subclass constructor\n",x->function->name.line);exit(1);
+    }
+    Class*base=x->current_class->base;
+    Function*ctor=resolve_overload(x,base,base->name,args,false,false,true);
+    if(!ctor){
+        if(expr_list_count(args)==0&&!class_has_constructor(x->program,base)){
+            emit_ctor_call(x,base,NULL);return;
+        }
+        fprintf(stderr,"line %zu: no matching parent constructor overload\n",x->function->name.line);exit(1);
+    }
+    if(!can_access(ctor->access,ctor->owner,x)){
+        fprintf(stderr,"line %zu: parent constructor is not accessible here\n",ctor->name.line);exit(1);
+    }
+    Token this_token={.kind=TOK_THIS,.start="this",.len=4,.line=x->function->name.line};
+    VSym*this_sym=sym_find(x->st,this_token);
+    if(!this_sym){fprintf(stderr,"error: missing constructor receiver slot\n");exit(1);}
+    emit_load_rax_rbp(x->cb,this_sym->off);
+    emit_call_arguments(x,ctor,args,NULL,true,true);
+    emit_call_fixup(x,ctor);
+}
+
+static void emit_stmt(EmitCtx*x,Stmt*s) {
+        CodeBuf*c=x->cb;
+        if(!s)return;
+        switch(s->kind){
+            case STMT_BLOCK:
+                for(Stmt*q=s->body;q;q=q->next)emit_stmt(x,q);
+                break;
+            case STMT_VAR:{
+                Token type=s->type;
+                if(s->expr&&type.start&&expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: input() has an inferred type; use var value = input() or cast it explicitly\n",s->name.line);exit(1);
+                }
+                if(!type.start&&s->expr&&
+                   (s->expr->kind==EXPR_NEW_OBJECT||s->expr->kind==EXPR_NEW_ARRAY))type=s->expr->name;
+                if(!type.start&&s->expr)type=expr_type(x,s->expr);
+                VSym*v=sym_add_typed(x->st,s->name,type,x->program);
+                if(s->expr&&s->expr->kind==EXPR_NEW_ARRAY){
+                    sym_add_len_slot(x->st,v);v->is_owned=true;emit_array_init(x,s->expr,v);
+                }else{
+                    if(s->expr&&s->expr->kind==EXPR_NEW_OBJECT)v->is_owned=true;
+                    emit_expr(x,s->expr);emit_store_rax_rbp(c,v->off);
+                }
+                break;
+            }
+            case STMT_ASSIGN:{
+                if(s->op!=TOK_EQ&&expr_type(x,s->target).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: input values must be converted with int(value) before numeric operations\n",s->name.line);exit(1);
+                }
+                if(s->op==TOK_INC||s->op==TOK_DEC){
+                    emit_expr(x,s->target);
+                    emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,(uint8_t)(s->op==TOK_INC?0xC0:0xC8));
+                    emit_store_target(x,s->target);break;
+                }
+                if(s->op==TOK_EQ)emit_expr(x,s->expr);
+                else{
+                    emit_expr(x,s->target);emit_u8(c,0x50);emit_expr(x,s->expr);
+                    emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1);emit_u8(c,0x58);
+                    emit_compound_op(c,s->op);
+                }
+                emit_store_target(x,s->target);break;
+            }
+            case STMT_RETURN:
+                if(s->expr&&expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before returning it\n",s->name.line);exit(1);
+                }
+                if(s->expr)emit_expr(x,s->expr);else{emit_u8(c,0x31);emit_u8(c,0xC0);}
+                emit_cleanup_locals(x,true);
+                emit_epilogue(c);break;
+            case STMT_PRINT:{
+                emit_print_expr(x,s->expr);break;
+            }
+            case STMT_EXPR:
+                if(s->expr&&s->expr->kind==EXPR_CALL&&!s->expr->lhs&&s->expr->name.kind==TOK_SUPER){
+                    fprintf(stderr,"line %zu: super(...) must be the first statement of a subclass constructor\n",s->expr->name.line);exit(1);
+                }
+                emit_expr(x,s->expr);break;
+            case STMT_IF:{
+                if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
+                }
+                emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+                size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+                emit_stmt(x,s->body);
+                if(s->else_body){size_t jmp=c->len;emit_u8(c,0xE9);emit_i32(c,0);patch_jump(c,je);emit_stmt(x,s->else_body);patch_jump(c,jmp);}
+                else patch_jump(c,je);
+                break;
+            }
+            case STMT_WHILE:{
+                if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
+                }
+                size_t start=c->len,oldb=x->loop->break_count,oldc=x->loop->continue_count;
+                emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+                size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+                emit_stmt(x,s->body);
+                emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(start-(back+4)));
+                patch_jump(c,je);
+                for(size_t i=oldb;i<x->loop->break_count;i++)patch_jump(c,x->loop->breaks[i]);
+                for(size_t i=oldc;i<x->loop->continue_count;i++)patch_jump(c,x->loop->continues[i]);
+                break;
+            }
+            case STMT_DOWHILE:{
+                size_t start=c->len;emit_stmt(x,s->body);
+                if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
+                }
+                emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+                emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,(int32_t)(start-(c->len)));
+                break;
+            }
+            case STMT_FOR_RANGE:{
+                if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE||expr_type(x,s->expr2).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before using it in a loop range\n",x->function->name.line);exit(1);
+                }
+                size_t oldb=x->loop->break_count,oldc=x->loop->continue_count;
+                VSym*v=sym_add(x->st,s->name);emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);
+                size_t start=c->len;
+                emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x85);emit_i32(c,-v->off);emit_u8(c,0x50);
+                emit_expr(x,s->expr2);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1);emit_u8(c,0x58);
+                emit_u8(c,0x48);emit_u8(c,0x39);emit_u8(c,0xC8);emit_u8(c,0x0F);emit_u8(c,0x9C);emit_u8(c,0xC0);
+                emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+                emit_stmt(x,s->body);emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0x85);emit_i32(c,-v->off);
+                emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(start-(back+4)));patch_jump(c,je);
+                for(size_t i=oldb;i<x->loop->break_count;i++)patch_jump(c,x->loop->breaks[i]);
+                for(size_t i=oldc;i<x->loop->continue_count;i++)patch_jump(c,x->loop->continues[i]);
+                break;
+            }
+            case STMT_FOR_C:{
+                if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE||expr_type(x,s->expr2).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
+                }
+                size_t oldb=x->loop->break_count,oldc=x->loop->continue_count;
+                emit_expr(x,s->expr);VSym*v=sym_add(x->st,s->name);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);
+                size_t start=c->len;
+                emit_expr(x,s->expr2);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
+                size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
+                emit_stmt(x,s->body);
+                if(s->a&&s->a->name.start){
+                    VSym*u=sym_find(x->st,s->a->name);
+                    if(s->a->op==TOK_INC){emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,0x85);emit_i32(c,-u->off);}
+                }
+                emit_u8(c,0xE9);size_t back=c->len;emit_i32(c,(int32_t)(start-(back+4)));patch_jump(c,je);
+                for(size_t i=oldb;i<x->loop->break_count;i++)patch_jump(c,x->loop->breaks[i]);
+                for(size_t i=oldc;i<x->loop->continue_count;i++)patch_jump(c,x->loop->continues[i]);
+                break;
+            }
+            case STMT_BREAK:
+                x->loop->breaks[x->loop->break_count++]=c->len;emit_u8(c,0xE9);emit_i32(c,0);break;
+            case STMT_CONTINUE:
+                x->loop->continues[x->loop->continue_count++]=c->len;emit_u8(c,0xE9);emit_i32(c,0);break;
+            case STMT_SWITCH:{
+                if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
+                    fprintf(stderr,"line %zu: convert dynamic input before using it in a switch\n",x->function->name.line);exit(1);
+                }
+                size_t oldb=x->loop->break_count;
+                emit_expr(x,s->expr);emit_u8(c,0x49);emit_u8(c,0x89);emit_u8(c,0xC0); /* r8 = switch value */
+                size_t matches[128]={0};size_t nm=0;
+                for(Stmt*q=s->a;q;q=q->next){
+                    if(expr_type(x,q->expr).kind==TOK_INPUT_VALUE){
+                        fprintf(stderr,"line %zu: convert dynamic input before using it in a switch\n",x->function->name.line);exit(1);
+                    }
+                    emit_expr(x,q->expr);
+                    emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1); /* rcx=case */
+                    emit_u8(c,0x4C);emit_u8(c,0x89);emit_u8(c,0xC0); /* rax=r8 */
+                    emit_u8(c,0x48);emit_u8(c,0x39);emit_u8(c,0xC8);
+                    matches[nm]=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);nm++;
+                }
+                size_t end_or_default=c->len;emit_u8(c,0xE9);emit_i32(c,0);
+                size_t ci=0;
+                for(Stmt*q=s->a;q;q=q->next){patch_jump(c,matches[ci++]);for(Stmt*b=q->body;b;b=b->next)emit_stmt(x,b);}
+                if(s->b){patch_jump(c,end_or_default);for(Stmt*b=s->b->body;b;b=b->next)emit_stmt(x,b);}
+                if(!s->b)patch_jump(c,end_or_default);
+                for(size_t i=oldb;i<x->loop->break_count;i++)patch_jump(c,x->loop->breaks[i]);
+                break;
+            }
+            case STMT_TRY:case STMT_THROW:case STMT_IMPORT:case STMT_STUB:break;
+        }
+    }
+typedef struct { Function *function; size_t addr; } FuncAddr;
+
+void compile_program(CodeBuf*c,Program*program,Arena*arena) {
+        size_t start_call=c->len;emit_u8(c,0xE8);emit_i32(c,0);
+        emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC7);
+        emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0xC0);emit_u32(c,60);
+        emit_u8(c,0x0F);emit_u8(c,0x05);
+
+        FuncAddr addrs[128]={0};size_t ac=0;
+        StringPool sp={0};CallFixPool calls={0};LoopCtx loop={0};
+
+        for(Function*f=program->functions;f;f=f->next){
+            if(ac>=128){fprintf(stderr,"error: too many functions\n");exit(1);}
+            addrs[ac].function=f;addrs[ac].addr=c->len;ac++;
+            SymTable st={0};
+            if(f->owner){
+                Token this_name={.kind=TOK_IDENT,.start="this",.len=4,.line=f->name.line};
+                VSym*this_sym=sym_add(&st,this_name);this_sym->type=f->owner->name;
+            }
+            for(Param*p=f->params;p;p=p->next)sym_add_typed(&st,p->name,p->type,program);
+            EmitCtx x={.cb=c,.st=&st,.sp=&sp,.calls=&calls,.loop=&loop,.arena=arena,.program=program,.function=f,.current_class=f->owner};
+            emit_u8(c,0x55);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xE5);
+            emit_u8(c,0x48);emit_u8(c,0x81);emit_u8(c,0xEC);emit_u32(c,8192);
+            size_t pi=f->owner?1:0;
+            if(f->owner){VSym*ts=sym_find(&st,(Token){.start="this",.len=4});emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xBD);emit_i32(c,-ts->off);}
+            for(Param*p=f->params;p;p=p->next,pi++){
+                VSym*v=sym_find(&st,p->name);
+                if(pi==0){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xBD);emit_i32(c,-v->off);}
+                else if(pi==1){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xB5);emit_i32(c,-v->off);}
+                else if(pi==2){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x95);emit_i32(c,-v->off);}
+                else if(pi==3){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x8D);emit_i32(c,-v->off);}
+                else if(pi==4){emit_u8(c,0x4C);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);}
+                else if(pi==5){emit_u8(c,0x4C);emit_u8(c,0x89);emit_u8(c,0x8D);emit_i32(c,-v->off);}
+            }
+            Stmt*first=f->body&&f->body->kind==STMT_BLOCK?f->body->body:NULL;
+            bool explicit_super=is_super_constructor_stmt(first);
+            if(f->is_constructor){
+                if(explicit_super)emit_super_constructor(&x,first->expr->args);
+                else if(f->owner&&f->owner->base)emit_super_constructor(&x,NULL);
+            }else if(explicit_super){
+                fprintf(stderr,"line %zu: super(...) is only valid in a constructor\n",first->expr->name.line);exit(1);
+            }
+            if(f->body&&f->body->kind==STMT_BLOCK){
+                for(Stmt*q=explicit_super?first->next:first;q;q=q->next)emit_stmt(&x,q);
+            }else emit_stmt(&x,f->body);
+            emit_cleanup_locals(&x,false);
+            emit_u8(c,0x31);emit_u8(c,0xC0);emit_epilogue(c);
+        }
+        for(size_t i=0;i<calls.count;i++){
+            size_t target=SIZE_MAX;
+            for(size_t j=0;j<ac;j++){
+                Function*f=addrs[j].function;
+                if(f==calls.items[i].target){target=addrs[j].addr;break;}
+            }
+            if(target==SIZE_MAX){fprintf(stderr,"error: unresolved function or class method\n");exit(1);}
+            int32_t rel=(int32_t)(target-(calls.items[i].patch_pos+4));
+            memcpy(c->buf+calls.items[i].patch_pos,&rel,4);
+        }
+        size_t main_addr=SIZE_MAX;
+        for(size_t i=0;i<ac;i++){
+            Function*f=addrs[i].function;
+            if(!f->owner&&f->name.len==4&&memcmp(f->name.start,"main",4)==0)main_addr=addrs[i].addr;
+        }
+        if(main_addr==SIZE_MAX){fprintf(stderr,"error: missing int main() function\n");exit(1);}
+        int32_t rel=(int32_t)(main_addr-(start_call+5));memcpy(c->buf+start_call+1,&rel,4);
+        for(size_t i=0;i<sp.count;i++){
+            size_t off=c->len;int32_t disp=(int32_t)(off-(sp.items[i].patch_pos+4));
+            memcpy(c->buf+sp.items[i].patch_pos,&disp,4);
+            for(size_t j=0;j<sp.items[i].len;j++)emit_u8(c,(uint8_t)sp.items[i].data[j]);
+            emit_u8(c,0);
+        }
+    }
+
+static void put_u16(uint8_t*p,uint16_t v){memcpy(p,&v,2);}
+static void put_u32(uint8_t*p,uint32_t v){memcpy(p,&v,4);}
+static void put_u64(uint8_t*p,uint64_t v){memcpy(p,&v,8);}
+void write_elf64(const char*path,const CodeBuf*c){
+        uint8_t h[120]={0};uint64_t total=120+c->len;
+        h[0]=0x7f;h[1]='E';h[2]='L';h[3]='F';h[4]=2;h[5]=1;h[6]=1;
+        put_u16(h+16,2);put_u16(h+18,0x3e);put_u32(h+20,1);put_u64(h+24,0x400078);put_u64(h+32,64);
+        put_u16(h+52,64);put_u16(h+54,56);put_u16(h+56,1);
+        put_u32(h+64,1);put_u32(h+68,5);put_u64(h+72,0);put_u64(h+80,0x400000);put_u64(h+88,0x400000);
+        put_u64(h+96,total);put_u64(h+104,total);put_u64(h+112,0x1000);
+        FILE*f=fopen(path,"wb");if(!f){perror(path);exit(1);}
+        if(fwrite(h,1,sizeof(h),f)!=sizeof(h)||fwrite(c->buf,1,c->len,f)!=c->len){fprintf(stderr,"error: write failed\n");fclose(f);exit(1);}
+        fclose(f);chmod(path,0755);
+    }
+

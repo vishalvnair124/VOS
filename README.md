@@ -164,12 +164,12 @@ vos/
 ├── README.md
 ├── Makefile
 ├── boot/                       # Stage 1: Zero-dependency pure C bootstrap compiler
-│   ├── arena.c                 # Single mmap bump allocator
+│   ├── vosl.h                  # Shared compiler types and module interfaces
+│   ├── arena.c                 # Single mmap bump allocator and source loading
 │   ├── lexer.c                 # Tokenizer for .vosl syntax
 │   ├── parser.c                # Recursive descent + Pratt parser
-│   ├── sema.c                  # Type checker, struct layout & memory regions
-│   ├── emit_x86_64.c           # Raw x86_64 machine-code byte emitter
-│   ├── elf64.c                 # Minimal ELF64 executable writer
+│   ├── sema.c                  # Class/struct layout and declaration validation
+│   ├── emit_x64.c              # x86_64 emitter and minimal ELF64 writer
 │   └── main.c                  # CLI entry point (./vosc_boot input.vosl -o out)
 │
 ├── compiler/                   # Stage 2: Self-hosted VOS Language compiler (written in .vosl)
