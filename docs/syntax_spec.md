@@ -340,6 +340,28 @@ class Sensor {
 }
 ```
 
+### Static Class Members
+
+`static` declares class-owned fields and methods. Static fields are shared by every
+instance and static methods have no `this` receiver. Access static members through
+the class name; object access is rejected.
+
+```vos
+class Counter {
+    public static int count = 0;
+
+    public static int bump(var int amount = 1) {
+        count += amount;
+        return count;
+    }
+}
+
+int main() {
+    print(Counter.bump());
+    return Counter.count;
+}
+```
+
 ### 8.2 Hardware Structs & MMIO Pointers (VishalOS Kernel)
 
 ```vos

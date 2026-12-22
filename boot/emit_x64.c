@@ -43,6 +43,8 @@ typedef struct { size_t patch_pos; const char*data; size_t len; } StringFix;
 typedef struct { StringFix items[MAX_STRINGS];size_t count; } StringPool;
 typedef struct { Function*target;size_t patch_pos; } CallFix;
 typedef struct { CallFix items[256];size_t count;} CallFixPool;
+typedef struct { size_t patch_pos; size_t slot; } StaticFix;
+typedef struct { StaticFix items[256];size_t count; } StaticPool;
 typedef struct { size_t breaks[256]; size_t break_count; size_t continues[256]; size_t continue_count; } LoopCtx;
 
 static void patch_jump(CodeBuf*c,size_t patch) {
@@ -50,7 +52,7 @@ static void patch_jump(CodeBuf*c,size_t patch) {
     size_t pos=patch+(c->buf[patch]==0x0F?2:1);memcpy(c->buf+pos,&disp,4);
 }
 typedef struct {
-    CodeBuf*cb;SymTable*st;StringPool*sp;CallFixPool*calls;LoopCtx*loop;
+    CodeBuf*cb;SymTable*st;StringPool*sp;CallFixPool*calls;StaticPool*statics;LoopCtx*loop;
     Arena*arena;Program*program;Function*function;Class*current_class;
     Expr*input_exprs[MAX_INPUT_TEMPS];int32_t input_offsets[MAX_INPUT_TEMPS];size_t input_count;
 } EmitCtx;
@@ -87,6 +89,20 @@ static Field *field_find(Class*c,Token name) {
     return NULL;
 }
 
+static Field *static_field_find(Class*c,Token name) {
+    for(;c;c=c->base)for(Field*f=c->fields;f;f=f->next)
+        if(f->is_static&&same_token(f->name,name))return f;
+    return NULL;
+}
+
+static Field *static_field_find_for_expr(EmitCtx*x,Expr*base,Token name) {
+    if(base&&base->kind==EXPR_VAR){
+        Class*c=class_find(x->program,base->name);
+        if(c)return static_field_find(c,name);
+    }
+    return NULL;
+}
+
 static Field *struct_field_find(Struct*s,Token name) {
     if(!s)return NULL;
     for(Field*f=s->fields;f;f=f->next)if(same_token(f->name,name))return f;
@@ -95,6 +111,8 @@ static Field *struct_field_find(Struct*s,Token name) {
 
 static Struct *expr_struct_type(EmitCtx*,Expr*);
 static Field *field_find_for_expr(EmitCtx*x,Expr*base,Token name) {
+    Field*sf=static_field_find_for_expr(x,base,name);
+    if(sf)return sf;
     Class*c=expr_class(x,base);
     if(c)return field_find(c,name);
     return struct_field_find(expr_struct_type(x,base),name);
@@ -157,6 +175,10 @@ static Token expr_type(EmitCtx*x,Expr*e) {
         case EXPR_BOOL:return builtin_type(TOK_BOOL);
         case EXPR_NULL:return (Token){.kind=TOK_NULL,.start="null",.len=4};
         case EXPR_VAR:{
+            if(x->current_class){
+                Field*sf=static_field_find(x->current_class,e->name);
+                if(sf)return sf->type;
+            }
             VSym*v=sym_find(x->st,e->name);return v?v->type:(Token){0};
         }
         case EXPR_NEW_OBJECT:case EXPR_NEW_ARRAY:return e->name;
@@ -170,6 +192,13 @@ static Token expr_type(EmitCtx*x,Expr*e) {
                 if(e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER){
                     Function*f=resolve_overload(x,x->current_class?x->current_class->base:NULL,e->name,e->args,false,true,false);
                     return f?f->ret_type:(Token){0};
+                }
+                if(e->lhs->kind==EXPR_VAR){
+                    Class*owner=class_find(x->program,e->lhs->name);
+                    if(owner){
+                        Function*f=resolve_overload(x,owner,e->name,e->args,false,true,false);
+                        return f?f->ret_type:(Token){0};
+                    }
                 }
                 Class*c=class_find(x->program,expr_type(x,e->lhs));
                 Function*f=resolve_overload(x,c,e->name,e->args,false,true,false);
@@ -658,7 +687,7 @@ static void emit_call_arguments(EmitCtx*x,Function*f,ExprList*actuals,
                                 Expr*receiver,bool has_receiver,bool receiver_in_rax) {
     CodeBuf*cb=x->cb;size_t count=0;
     for(Param*p=f->params;p;p=p->next)count++;
-    if(count>(f->owner?5u:6u)){fprintf(stderr,"line %zu: function has too many parameters for the native ABI\n",f->name.line);exit(1);}
+    if(count>((f->owner&&!f->is_static)?5u:6u)){fprintf(stderr,"line %zu: function has too many parameters for the native ABI\n",f->name.line);exit(1);}
     if(has_receiver){
         if(!receiver_in_rax)emit_expr(x,receiver);
         emit_u8(cb,0x50);
@@ -761,6 +790,16 @@ static void emit_dynamic_method_call(EmitCtx*x,Function*m,Class*static_class) {
 }
 
 static void emit_method_call(EmitCtx*x,Expr*e) {
+    if(e->lhs&&e->lhs->kind==EXPR_VAR){
+        Class*static_owner=class_find(x->program,e->lhs->name);
+        if(static_owner){
+            Function*m=resolve_overload(x,static_owner,e->name,e->args,false,true,false);
+            if(!m){fprintf(stderr,"line %zu: unknown static method or no matching overload\n",e->name.line);exit(1);}
+            if(!m->is_static){fprintf(stderr,"line %zu: instance method '%.*s' cannot be called through class name\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
+            if(!can_access(m->access,m->owner,x)){fprintf(stderr,"line %zu: method '%.*s' is not accessible here\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
+            emit_call_arguments(x,m,e->args,NULL,false,false);emit_call_fixup(x,m);return;
+        }
+    }
     bool super_call=e->lhs&&e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER;
     Class*c=super_call?(x->current_class?x->current_class->base:NULL):
                         class_find(x->program,expr_type(x,e->lhs));
@@ -774,6 +813,7 @@ static void emit_method_call(EmitCtx*x,Expr*e) {
     }
     Function*m=resolve_overload(x,c,e->name,e->args,false,true,false);
     if(!m){fprintf(stderr,"line %zu: unknown method or no matching overload\n",e->name.line);exit(1);}
+    if(m->is_static){fprintf(stderr,"line %zu: static method '%.*s' cannot be called through an object\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
     if(!can_access(m->access,m->owner,x)){
         fprintf(stderr,"line %zu: method '%.*s' is not accessible here\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
     }
@@ -794,6 +834,20 @@ static void emit_index_address(EmitCtx*x,Expr*e) {
     emit_u8(x->cb,0x48);emit_u8(x->cb,0x01);emit_u8(x->cb,0xC8);
 }
 
+static void emit_static_load(EmitCtx*x,Field*f) {
+    if(x->statics->count>=256){fprintf(stderr,"error: too many static fields\n");exit(1);}
+    size_t patch=x->cb->len;
+    emit_u8(x->cb,0x48);emit_u8(x->cb,0x8B);emit_u8(x->cb,0x05);emit_i32(x->cb,0);
+    x->statics->items[x->statics->count++]=(StaticFix){patch,f->static_slot};
+}
+
+static void emit_static_store(EmitCtx*x,Field*f) {
+    if(x->statics->count>=256){fprintf(stderr,"error: too many static fields\n");exit(1);}
+    size_t patch=x->cb->len;
+    emit_u8(x->cb,0x48);emit_u8(x->cb,0x89);emit_u8(x->cb,0x05);emit_i32(x->cb,0);
+    x->statics->items[x->statics->count++]=(StaticFix){patch,f->static_slot};
+}
+
 static void emit_expr(EmitCtx*x,Expr*e) {
     if(!e){emit_u8(x->cb,0x31);emit_u8(x->cb,0xC0);return;}
     CodeBuf*c=x->cb;
@@ -807,6 +861,10 @@ static void emit_expr(EmitCtx*x,Expr*e) {
             emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xF0);
             break;
         case EXPR_VAR:{
+            if(x->current_class){
+                Field*sf=static_field_find(x->current_class,e->name);
+                if(sf){emit_static_load(x,sf);break;}
+            }
             VSym*s=sym_find(x->st,e->name);if(!s){fprintf(stderr,"line %zu: undefined variable\n",e->name.line);exit(1);}
             emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x85);emit_i32(c,-s->off);break;
         }
@@ -814,6 +872,12 @@ static void emit_expr(EmitCtx*x,Expr*e) {
             Field*f=field_find_for_expr(x,e->lhs,e->name);
             if(!f){fprintf(stderr,"line %zu: unknown field\n",e->name.line);exit(1);}
             check_field_access(x,f,e->name);
+            if(f->is_static){
+                if(!(e->lhs&&e->lhs->kind==EXPR_VAR&&class_find(x->program,e->lhs->name))){
+                    fprintf(stderr,"line %zu: static field '%.*s' must be accessed through its class\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
+                }
+                emit_static_load(x,f);break;
+            }
             emit_expr(x,e->lhs);
             if(f->struct_type){
                 emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0x80);emit_i32(c,(int32_t)f->offset);
@@ -1157,6 +1221,10 @@ static void emit_cleanup_locals(EmitCtx*x,bool preserve_rax) {
 static void emit_store_target(EmitCtx*x,Expr*target) {
     CodeBuf*cb=x->cb;
     if(target->kind==EXPR_VAR){
+        if(x->current_class){
+            Field*sf=static_field_find(x->current_class,target->name);
+            if(sf){emit_static_store(x,sf);return;}
+        }
         VSym*v=sym_find(x->st,target->name);
         if(!v){fprintf(stderr,"line %zu: undefined variable\n",target->name.line);exit(1);}
         emit_store_rax_rbp(cb,v->off);return;
@@ -1165,6 +1233,12 @@ static void emit_store_target(EmitCtx*x,Expr*target) {
         Field*f=field_find_for_expr(x,target->lhs,target->name);
         if(!f){fprintf(stderr,"line %zu: unknown field\n",target->name.line);exit(1);}
         check_field_access(x,f,target->name);
+        if(f->is_static){
+            if(!(target->lhs&&target->lhs->kind==EXPR_VAR&&class_find(x->program,target->lhs->name))){
+                fprintf(stderr,"line %zu: static field '%.*s' cannot be assigned through an object\n",target->name.line,(int)target->name.len,target->name.start);exit(1);
+            }
+            emit_static_store(x,f);return;
+        }
         if(f->struct_type){
             fprintf(stderr,"line %zu: whole-struct assignment is not supported; assign its fields individually\n",target->name.line);exit(1);
         }
@@ -1380,28 +1454,45 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
 typedef struct { Function *function; size_t addr; } FuncAddr;
 
 void compile_program(CodeBuf*c,Program*program,Arena*arena) {
-        size_t start_call=c->len;emit_u8(c,0xE8);emit_i32(c,0);
+        FuncAddr addrs[128]={0};size_t ac=0;
+        StringPool sp={0};CallFixPool calls={0};LoopCtx loop={0};
+        StaticPool statics={0};
+
+        SymTable setup_syms={0};
+        EmitCtx setup={.cb=c,.st=&setup_syms,.sp=&sp,.calls=&calls,.statics=&statics,.loop=&loop,
+                       .arena=arena,.program=program,.function=NULL,.current_class=NULL};
+        size_t static_slot_count=0;
+        for(Class*cl=program->classes;cl;cl=cl->next){
+            for(Field*f=cl->fields;f;f=f->next){
+                if(!f->is_static)continue;
+                if(f->static_slot+1>static_slot_count)static_slot_count=f->static_slot+1;
+                if(f->init){
+                    emit_expr(&setup,f->init);
+                    emit_static_store(&setup,f);
+                }
+            }
+        }
+
+        size_t start_call=c->len;
+        emit_u8(c,0xE8);emit_i32(c,0);
         emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC7);
         emit_u8(c,0x48);emit_u8(c,0xC7);emit_u8(c,0xC0);emit_u32(c,60);
         emit_u8(c,0x0F);emit_u8(c,0x05);
-
-        FuncAddr addrs[128]={0};size_t ac=0;
-        StringPool sp={0};CallFixPool calls={0};LoopCtx loop={0};
 
         for(Function*f=program->functions;f;f=f->next){
             if(ac>=128){fprintf(stderr,"error: too many functions\n");exit(1);}
             addrs[ac].function=f;addrs[ac].addr=c->len;ac++;
             SymTable st={0};
-            if(f->owner){
+            if(f->owner&&!f->is_static){
                 Token this_name={.kind=TOK_IDENT,.start="this",.len=4,.line=f->name.line};
                 VSym*this_sym=sym_add(&st,this_name);this_sym->type=f->owner->name;
             }
             for(Param*p=f->params;p;p=p->next)sym_add_typed(&st,p->name,p->type,program);
-            EmitCtx x={.cb=c,.st=&st,.sp=&sp,.calls=&calls,.loop=&loop,.arena=arena,.program=program,.function=f,.current_class=f->owner};
+            EmitCtx x={.cb=c,.st=&st,.sp=&sp,.calls=&calls,.statics=&statics,.loop=&loop,.arena=arena,.program=program,.function=f,.current_class=f->owner};
             emit_u8(c,0x55);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xE5);
             emit_u8(c,0x48);emit_u8(c,0x81);emit_u8(c,0xEC);emit_u32(c,8192);
-            size_t pi=f->owner?1:0;
-            if(f->owner){VSym*ts=sym_find(&st,(Token){.start="this",.len=4});emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xBD);emit_i32(c,-ts->off);}
+            size_t pi=f->owner&&!f->is_static?1:0;
+            if(f->owner&&!f->is_static){VSym*ts=sym_find(&st,(Token){.start="this",.len=4});emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xBD);emit_i32(c,-ts->off);}
             for(Param*p=f->params;p;p=p->next,pi++){
                 VSym*v=sym_find(&st,p->name);
                 if(pi==0){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xBD);emit_i32(c,-v->off);}
@@ -1448,6 +1539,15 @@ void compile_program(CodeBuf*c,Program*program,Arena*arena) {
             for(size_t j=0;j<sp.items[i].len;j++)emit_u8(c,(uint8_t)sp.items[i].data[j]);
             emit_u8(c,0);
         }
+        size_t static_base=c->len;
+        for(size_t i=0;i<statics.count;i++){
+            StaticFix*f=&statics.items[i];
+            int32_t disp=(int32_t)(static_base+f->slot*8-(f->patch_pos+7));
+            memcpy(c->buf+f->patch_pos+3,&disp,4);
+        }
+        for(size_t i=0;i<static_slot_count;i++){
+            emit_u64(c,0);
+        }
     }
 
 static void put_u16(uint8_t*p,uint16_t v){memcpy(p,&v,2);}
@@ -1458,7 +1558,7 @@ void write_elf64(const char*path,const CodeBuf*c){
         h[0]=0x7f;h[1]='E';h[2]='L';h[3]='F';h[4]=2;h[5]=1;h[6]=1;
         put_u16(h+16,2);put_u16(h+18,0x3e);put_u32(h+20,1);put_u64(h+24,0x400078);put_u64(h+32,64);
         put_u16(h+52,64);put_u16(h+54,56);put_u16(h+56,1);
-        put_u32(h+64,1);put_u32(h+68,5);put_u64(h+72,0);put_u64(h+80,0x400000);put_u64(h+88,0x400000);
+        put_u32(h+64,1);put_u32(h+68,7);put_u64(h+72,0);put_u64(h+80,0x400000);put_u64(h+88,0x400000);
         put_u64(h+96,total);put_u64(h+104,total);put_u64(h+112,0x1000);
         FILE*f=fopen(path,"wb");if(!f){perror(path);exit(1);}
         if(fwrite(h,1,sizeof(h),f)!=sizeof(h)||fwrite(c->buf,1,c->len,f)!=c->len){fprintf(stderr,"error: write failed\n");fclose(f);exit(1);}

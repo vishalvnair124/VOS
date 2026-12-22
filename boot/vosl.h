@@ -15,7 +15,7 @@ typedef enum {
     TOK_VAR, TOK_CONST,
     TOK_VOID, TOK_INT_TYPE, TOK_DOUBLE, TOK_STRING, TOK_BOOL, TOK_U8, TOK_U16,
     TOK_U32, TOK_U64, TOK_USIZE,
-    TOK_RETURN, TOK_PRINT, TOK_INPUT,
+    TOK_RETURN, TOK_PRINT, TOK_INPUT, TOK_STATIC,
     TOK_IF, TOK_ELSE, TOK_SWITCH, TOK_CASE, TOK_DEFAULT, TOK_WHILE, TOK_DO, TOK_FOR,
     TOK_IN, TOK_BREAK, TOK_CONTINUE,
     TOK_CLASS, TOK_STRUCT, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
@@ -92,7 +92,7 @@ typedef struct Function {
     Stmt *body;
     Class *owner;
     Access access;
-    bool is_constructor, is_destructor, is_override;
+    bool is_constructor, is_destructor, is_override, is_static;
     struct Function *next;
 } Function;
 
@@ -103,6 +103,9 @@ typedef struct Field {
     Access access;
     Class *owner;
     Struct *struct_owner, *struct_type;
+    bool is_static;
+    size_t static_slot;
+    Expr *init;
     struct Field *next;
 } Field;
 

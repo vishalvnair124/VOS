@@ -55,7 +55,7 @@ void lex_next(Lexer *l) {
         t.len = (size_t)((l->src + l->pos) - t.start);
         #define KW(s,k) else if (tok_eq(t,s)) t.kind=k
         if (0) {}
-        KW("var",TOK_VAR); KW("const",TOK_CONST);
+        KW("var",TOK_VAR); KW("const",TOK_CONST); KW("static",TOK_STATIC);
         KW("void",TOK_VOID); KW("int",TOK_INT_TYPE); KW("double",TOK_DOUBLE); KW("string",TOK_STRING);
         KW("bool",TOK_BOOL); KW("u8",TOK_U8); KW("u16",TOK_U16); KW("u32",TOK_U32); KW("u64",TOK_U64); KW("usize",TOK_USIZE);
         KW("return",TOK_RETURN); KW("print",TOK_PRINT); KW("input",TOK_INPUT);

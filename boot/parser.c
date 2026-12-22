@@ -357,6 +357,15 @@ static Access parse_access(Lexer*l) {
     return ACCESS_PRIVATE;
 }
 
+static bool static_member_is_field(Lexer*l) {
+    Lexer peek=*l;
+    if(peek.cur.kind==TOK_VAR)lex_next(&peek);
+    if(!type_start(peek.cur.kind))return false;
+    lex_next(&peek);
+    if(peek.cur.kind==TOK_IDENT)lex_next(&peek);
+    return peek.cur.kind==TOK_EQ||peek.cur.kind==TOK_SEMI;
+}
+
 static Struct *parse_struct_decl(Arena*a,Lexer*l,Program*p,Class*owner) {
     expect(l,TOK_STRUCT,"'struct'");
     Struct*s=(Struct*)arena_alloc(a,sizeof(Struct));memset(s,0,sizeof(*s));
@@ -378,14 +387,23 @@ static Struct *parse_struct_decl(Arena*a,Lexer*l,Program*p,Class*owner) {
     return s;
 }
 
+static size_t next_static_slot;
+
 static Class *parse_class(Arena*a,Lexer*l,Program*p) {
     expect(l,TOK_CLASS,"'class'");Class*c=(Class*)arena_alloc(a,sizeof(Class));memset(c,0,sizeof(*c));
     c->name=expect(l,TOK_IDENT,"class name");
     if(l->cur.kind==TOK_EXTENDS){lex_next(l);c->base_name=expect(l,TOK_IDENT,"base class name");}
     expect(l,TOK_LBRACE,"'{'");
     while(l->cur.kind!=TOK_RBRACE&&l->cur.kind!=TOK_EOF){
-        Access access=parse_access(l);bool is_override=false;
-        if(l->cur.kind==TOK_OVERRIDE){is_override=true;lex_next(l);}
+        Access access=parse_access(l);bool is_override=false,is_static=false;
+        for(;;){
+            if(l->cur.kind==TOK_PUBLIC){lex_next(l);access=ACCESS_PUBLIC;}
+            else if(l->cur.kind==TOK_PROTECTED){lex_next(l);access=ACCESS_PROTECTED;}
+            else if(l->cur.kind==TOK_PRIVATE){lex_next(l);access=ACCESS_PRIVATE;}
+            else if(l->cur.kind==TOK_STATIC){is_static=true;lex_next(l);}
+            else if(l->cur.kind==TOK_OVERRIDE){is_override=true;lex_next(l);}
+            else break;
+        }
         if(l->cur.kind==TOK_STRUCT){
             if(is_override){fprintf(stderr,"line %zu: override can only be used on methods\n",l->cur.line);exit(1);}
             Struct*s=parse_struct_decl(a,l,p,c);
@@ -393,10 +411,14 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
             else{Struct*tail=c->nested_structs;while(tail->next)tail=tail->next;tail->next=s;}
             continue;
         }
-        if(l->cur.kind==TOK_VAR){
+        if(l->cur.kind==TOK_VAR||(is_static&&static_member_is_field(l))){
             if(is_override){fprintf(stderr,"line %zu: override can only be used on methods\n",l->cur.line);exit(1);}
-            lex_next(l);Field*f=(Field*)arena_alloc(a,sizeof(Field));memset(f,0,sizeof(*f));
+            if(l->cur.kind==TOK_VAR)lex_next(l);
+            Field*f=(Field*)arena_alloc(a,sizeof(Field));memset(f,0,sizeof(*f));
             f->name=parse_decl_name_type(l,&f->type,"field name");f->access=access;f->owner=c;
+            f->is_static=is_static;
+            if(is_static){f->static_slot=next_static_slot++;}
+            if(l->cur.kind==TOK_EQ){lex_next(l);f->init=parse_expr(a,l);}
             if(!c->fields)c->fields=f;else c->fields_tail->next=f;c->fields_tail=f;
             expect(l,TOK_SEMI,"';'");continue;
         }
@@ -420,8 +442,11 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
         if(is_override&&(is_ctor||is_dtor)){
             fprintf(stderr,"line %zu: constructors and destructors cannot be marked override\n",name.line);exit(1);
         }
+        if(is_static&&(is_ctor||is_dtor)){
+            fprintf(stderr,"line %zu: constructors and destructors cannot be static\n",name.line);exit(1);
+        }
         f->name=name;f->ret_type=ret;f->params=ph;f->owner=c;f->access=access;
-        f->is_override=is_override;f->is_constructor=is_ctor;f->is_destructor=is_dtor;
+        f->is_override=is_override;f->is_static=is_static;f->is_constructor=is_ctor;f->is_destructor=is_dtor;
         f->body=parse_block(a,l);
         if(is_dtor){if(c->destructor){fprintf(stderr,"line %zu: multiple destructors are not supported\n",name.line);exit(1);}c->destructor=f;}
         if(is_ctor&&!c->constructor)c->constructor=f;
@@ -432,6 +457,7 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
 
 Program parse_program(Arena*a,Lexer*l) {
     Program p={0};
+    next_static_slot=0;
     while(l->cur.kind!=TOK_EOF){
         if(l->cur.kind==TOK_CLASS){
             Class*c=parse_class(a,l,&p);

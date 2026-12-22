@@ -1,0 +1,32 @@
+class Counter {
+    public static int count = 0;
+    private var int value;
+
+    public Counter(var int start = 0) {
+        this.value = start;
+    }
+
+    public static int bump(var int amount = 1) {
+        count += amount;
+        return count;
+    }
+
+    public int get() {
+        return this.value;
+    }
+}
+
+int main() {
+    if (Counter.bump() != 1) {
+        return 1;
+    }
+    if (Counter.bump(4) != 5) {
+        return 2;
+    }
+    var Counter first = new Counter(10);
+    if (Counter.count != 5 || first.get() != 10) {
+        return 3;
+    }
+    print("static class feature pass\n");
+    return 42;
+}

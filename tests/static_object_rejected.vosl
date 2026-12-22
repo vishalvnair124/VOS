@@ -1,0 +1,12 @@
+class Example {
+    public static int value = 7;
+
+    public static int get() {
+        return value;
+    }
+}
+
+int main() {
+    var Example item = new Example();
+    return item.value;
+}
