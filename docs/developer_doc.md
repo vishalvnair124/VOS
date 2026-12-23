@@ -2,7 +2,7 @@
 
 This guide explains the compiler that exists today, how to build and inspect it, and how the project is expected to grow. It separates implemented behavior from the longer-term language design.
 
-Last updated: 2026-12-20
+Last updated: 2026-12-23
 
 ## 1. Where the Project Is Now
 
@@ -32,6 +32,52 @@ The current implemented subset includes:
 - Linux x86-64 machine-code and ELF64 output.
 
 The README has the fuller feature summary. The test suite verifies many supported cases, but passing tests do not by themselves prove every syntax edge case is covered.
+
+#### Stage 1 Keyword Support
+
+The keyword set below is split by actual Stage 1 behavior. A keyword marked **recognized/stub** is
+accepted or consumed by the lexer/parser, but its full language behavior is not implemented.
+
+| Status | Keywords |
+|---|---|
+| Implemented | `var`, `const`, `static`, `void`, `int`, `double`, `string`, `bool`, `u8`, `u16`, `u32`, `u64`, `usize` |
+| Implemented | `return`, `print`, `input` |
+| Implemented | `if`, `else`, `switch`, `case`, `default`, `while`, `do`, `for`, `in`, `break`, `continue` |
+| Implemented | `class`, `struct`, `public`, `private`, `protected`, `override`, `this`, `extends`, `super`, `new` |
+| Implemented | `true`, `false`, `null`, `xor` |
+| Recognized/stub only | `try`, `catch`, `finally`, `throw`, `throws`, `import`, `from`, `as` |
+
+Identifier names do not need to be declared in the lexer keyword table unless they are reserved
+words above. Module import/export, foreign interop, decorators, exception handling, and other
+advanced constructs may therefore appear in the lexer or be skipped by parser stubs, but they
+must not be considered implemented unless they are documented and tested under `make test`.
+
+#### Stage 1 Operator Support
+
+| Category | Operators | Stage 1 behavior |
+|---|---|---|
+| Arithmetic | `+`, `-`, `*`, `/`, `%` | Implemented; also usable in expressions and print interpolation |
+| Power | `^` | Implemented as right-associative exponentiation |
+| Absolute value | `\|x\|` | Implemented with matching `\|` delimiters |
+| Unary | `-`, `!`, `~` | Implemented: negative, logical NOT, and bitwise NOT |
+| Comparisons | `<`, `<=`, `>`, `>=`, `==`, `!=` | Implemented |
+| Bitwise | `&`, `\|`, `xor`, `<<`, `>>`, `~` | Implemented as binary bitwise operations where stated; `&=` and `\|=` are compound assignments |
+| Logical | `&&`, `\|\|` | Implemented |
+| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=` | Implemented for assignable variables and supported object/array fields |
+| Bitwise compound assignment | `&=`, `\|=`, `<<=`, `>>=` | Implemented |
+| Postfix | `++`, `--` | Implemented for variables and supported member targets |
+| Grouping/member/index | `( )`, `[ ]`, `.`, `..` | Implemented where used by expressions, arrays, member access, and range `for` |
+| Input/cast syntax | `input(...)`, `int(...)`, `double(...)`, `string(...)`, `bool(...)`, `u8(...)`, `u16(...)`, `u32(...)`, `u64(...)`, `usize(...)` | Implemented primitive input/cast syntax |
+
+Operator precedence from highest to lowest is: grouping, absolute-value and postfix operations;
+power; unary; multiplicative; additive; shifts; comparisons; equality; bitwise AND; bitwise XOR;
+bitwise OR; logical AND; logical OR; assignment. Assignment is right-associative. See
+`docs/syntax_spec.md` for syntax examples and conversion behavior.
+
+The lexer also recognizes separators and low-level/punctuation tokens such as `;`, `,`, `:`,
+`{}`, `@`, and `*`/`&` in declarations or expressions. Raw pointer, address-of/dereference,
+`@` decorator, and `..` notation beyond range loops are planned or otherwise not guaranteed by
+the Stage 1 feature set.
 
 ### What remains before calling Stage 1 complete
 
