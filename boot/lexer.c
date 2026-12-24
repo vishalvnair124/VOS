@@ -61,7 +61,8 @@ void lex_next(Lexer *l) {
         KW("return",TOK_RETURN); KW("print",TOK_PRINT); KW("input",TOK_INPUT);
         KW("if",TOK_IF); KW("else",TOK_ELSE); KW("switch",TOK_SWITCH); KW("case",TOK_CASE); KW("default",TOK_DEFAULT);
         KW("while",TOK_WHILE); KW("do",TOK_DO); KW("for",TOK_FOR); KW("in",TOK_IN); KW("break",TOK_BREAK); KW("continue",TOK_CONTINUE);
-        KW("class",TOK_CLASS); KW("struct",TOK_STRUCT); KW("public",TOK_PUBLIC); KW("private",TOK_PRIVATE); KW("this",TOK_THIS);
+        KW("class",TOK_CLASS); KW("interface",TOK_INTERFACE); KW("implements",TOK_IMPLEMENTS);
+        KW("struct",TOK_STRUCT); KW("public",TOK_PUBLIC); KW("private",TOK_PRIVATE); KW("this",TOK_THIS);
         KW("protected",TOK_PROTECTED); KW("override",TOK_OVERRIDE);
         KW("try",TOK_TRY); KW("catch",TOK_CATCH); KW("finally",TOK_FINALLY); KW("throw",TOK_THROW); KW("throws",TOK_THROWS);
         KW("import",TOK_IMPORT); KW("from",TOK_FROM); KW("as",TOK_AS); KW("extends",TOK_EXTENDS); KW("super",TOK_SUPER); KW("new",TOK_NEW);

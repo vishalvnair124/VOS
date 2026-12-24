@@ -1,0 +1,12 @@
+interface Resettable {
+    void reset();
+}
+
+class Incomplete implements Resettable {
+    public Incomplete() {
+    }
+}
+
+int main() {
+    return 0;
+}

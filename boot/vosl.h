@@ -18,7 +18,7 @@ typedef enum {
     TOK_RETURN, TOK_PRINT, TOK_INPUT, TOK_STATIC,
     TOK_IF, TOK_ELSE, TOK_SWITCH, TOK_CASE, TOK_DEFAULT, TOK_WHILE, TOK_DO, TOK_FOR,
     TOK_IN, TOK_BREAK, TOK_CONTINUE,
-    TOK_CLASS, TOK_STRUCT, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
+    TOK_CLASS, TOK_INTERFACE, TOK_IMPLEMENTS, TOK_STRUCT, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
     TOK_TRY, TOK_CATCH, TOK_FINALLY, TOK_THROW, TOK_THROWS,
     TOK_IMPORT, TOK_FROM, TOK_AS, TOK_EXTENDS, TOK_SUPER, TOK_NEW, TOK_FFI,
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACK, TOK_RBRACK,
@@ -92,11 +92,16 @@ typedef struct Function {
     Stmt *body;
     Class *owner;
     Access access;
-    bool is_constructor, is_destructor, is_override, is_static;
+    bool is_constructor, is_destructor, is_override, is_static, is_abstract;
     struct Function *next;
 } Function;
 
 typedef struct SwitchCase { Expr *value; Stmt *body; struct SwitchCase *next; } SwitchCase;
+typedef struct ClassBase {
+    Token name;
+    Class *klass;
+    struct ClassBase *next;
+} ClassBase;
 typedef struct Field {
     Token name, type;
     size_t offset, size;
@@ -121,12 +126,15 @@ struct Struct {
 struct Class {
     Token name, base_name;
     Class *base;
+    ClassBase *interfaces, *interfaces_tail;
+    ClassBase *interface_bases, *interface_bases_tail;
     Field *fields, *fields_tail;
     Struct *nested_structs;
     Function *constructor, *destructor;
     size_t field_count, size;
     uint32_t type_id;
-    unsigned layout_state;
+    unsigned layout_state, inheritance_state;
+    bool is_interface;
     struct Class *next;
 };
 

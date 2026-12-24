@@ -1,0 +1,61 @@
+interface Named {
+    string name();
+}
+
+interface Printable extends Named, Identified {
+    void show();
+}
+
+interface Identified {
+    int id();
+}
+
+class BaseRecord {
+    public var int baseValue;
+
+    public int readBase() {
+        return this.baseValue;
+    }
+}
+
+class Entity extends BaseRecord implements Printable, Identified {
+    public Entity() {
+        this.baseValue = 12;
+    }
+
+    public string name() {
+        return "entity";
+    }
+
+    public void show() {
+        print("${this.name()}\n");
+    }
+
+    public int id() {
+        return 7;
+    }
+}
+
+class SpecializedEntity extends Entity {
+}
+
+void display(var Printable item) {
+    print("${item.name()}\n");
+    item.show();
+}
+
+int readId(var Identified item) {
+    return item.id();
+}
+
+int main() {
+    var Entity entity = new Entity();
+    var SpecializedEntity specialized = new SpecializedEntity();
+    var BaseRecord base = new Entity();
+    if (base.readBase() != 12 || readId(entity) != 7) {
+        return 1;
+    }
+    display(entity);
+    display(specialized);
+    return 42;
+}

@@ -389,13 +389,40 @@ static Struct *parse_struct_decl(Arena*a,Lexer*l,Program*p,Class*owner) {
 
 static size_t next_static_slot;
 
-static Class *parse_class(Arena*a,Lexer*l,Program*p) {
-    expect(l,TOK_CLASS,"'class'");Class*c=(Class*)arena_alloc(a,sizeof(Class));memset(c,0,sizeof(*c));
+static void append_class_reference(Arena*a,Lexer*l,ClassBase**head,ClassBase**tail) {
+    ClassBase*ref=(ClassBase*)arena_alloc(a,sizeof(ClassBase));memset(ref,0,sizeof(*ref));
+    ref->name=expect(l,TOK_IDENT,"parent type name");
+    if(!*head)*head=ref;else (*tail)->next=ref;
+    *tail=ref;
+}
+
+static Class *parse_type_decl(Arena*a,Lexer*l,Program*p) {
+    bool is_interface=l->cur.kind==TOK_INTERFACE;
+    lex_next(l);
+    Class*c=(Class*)arena_alloc(a,sizeof(Class));memset(c,0,sizeof(*c));c->is_interface=is_interface;
     c->name=expect(l,TOK_IDENT,"class name");
-    if(l->cur.kind==TOK_EXTENDS){lex_next(l);c->base_name=expect(l,TOK_IDENT,"base class name");}
+    if(l->cur.kind==TOK_EXTENDS){
+        lex_next(l);
+        if(is_interface){
+            append_class_reference(a,l,&c->interface_bases,&c->interface_bases_tail);
+            while(l->cur.kind==TOK_COMMA){lex_next(l);append_class_reference(a,l,&c->interface_bases,&c->interface_bases_tail);}
+        }else{
+            c->base_name=expect(l,TOK_IDENT,"base class name");
+            if(l->cur.kind==TOK_COMMA){
+                fprintf(stderr,"line %zu: a class may extend only one class; use implements for interfaces\n",l->cur.line);exit(1);
+            }
+        }
+    }
+    if(l->cur.kind==TOK_IMPLEMENTS){
+        if(is_interface){fprintf(stderr,"line %zu: interfaces extend other interfaces; they do not use implements\n",l->cur.line);exit(1);}
+        lex_next(l);
+        append_class_reference(a,l,&c->interfaces,&c->interfaces_tail);
+        while(l->cur.kind==TOK_COMMA){lex_next(l);append_class_reference(a,l,&c->interfaces,&c->interfaces_tail);}
+    }
     expect(l,TOK_LBRACE,"'{'");
     while(l->cur.kind!=TOK_RBRACE&&l->cur.kind!=TOK_EOF){
-        Access access=parse_access(l);bool is_override=false,is_static=false;
+        Access access=is_interface?ACCESS_PUBLIC:parse_access(l);
+        bool is_override=false,is_static=false;
         for(;;){
             if(l->cur.kind==TOK_PUBLIC){lex_next(l);access=ACCESS_PUBLIC;}
             else if(l->cur.kind==TOK_PROTECTED){lex_next(l);access=ACCESS_PROTECTED;}
@@ -405,6 +432,7 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
             else break;
         }
         if(l->cur.kind==TOK_STRUCT){
+            if(is_interface){fprintf(stderr,"line %zu: interfaces cannot declare fields or nested structs\n",l->cur.line);exit(1);}
             if(is_override){fprintf(stderr,"line %zu: override can only be used on methods\n",l->cur.line);exit(1);}
             Struct*s=parse_struct_decl(a,l,p,c);
             if(!c->nested_structs)c->nested_structs=s;
@@ -412,6 +440,7 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
             continue;
         }
         if(l->cur.kind==TOK_VAR||(is_static&&static_member_is_field(l))){
+            if(is_interface){fprintf(stderr,"line %zu: interfaces cannot declare fields\n",l->cur.line);exit(1);}
             if(is_override){fprintf(stderr,"line %zu: override can only be used on methods\n",l->cur.line);exit(1);}
             if(l->cur.kind==TOK_VAR)lex_next(l);
             Field*f=(Field*)arena_alloc(a,sizeof(Field));memset(f,0,sizeof(*f));
@@ -439,6 +468,9 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
         }
         expect(l,TOK_LPAREN,"'('");Param*ph=NULL,*pt=NULL;parse_params(a,l,&ph,&pt);expect(l,TOK_RPAREN,"')'");
         Function*f=(Function*)arena_alloc(a,sizeof(Function));memset(f,0,sizeof(*f));
+        if(is_interface&&(is_ctor||is_dtor||is_static||is_override||access!=ACCESS_PUBLIC)){
+            fprintf(stderr,"line %zu: interface methods must be public instance method declarations\n",name.line);exit(1);
+        }
         if(is_override&&(is_ctor||is_dtor)){
             fprintf(stderr,"line %zu: constructors and destructors cannot be marked override\n",name.line);exit(1);
         }
@@ -447,7 +479,10 @@ static Class *parse_class(Arena*a,Lexer*l,Program*p) {
         }
         f->name=name;f->ret_type=ret;f->params=ph;f->owner=c;f->access=access;
         f->is_override=is_override;f->is_static=is_static;f->is_constructor=is_ctor;f->is_destructor=is_dtor;
-        f->body=parse_block(a,l);
+        if(is_interface){
+            expect(l,TOK_SEMI,"';' after interface method declaration");
+            f->is_abstract=true;
+        }else f->body=parse_block(a,l);
         if(is_dtor){if(c->destructor){fprintf(stderr,"line %zu: multiple destructors are not supported\n",name.line);exit(1);}c->destructor=f;}
         if(is_ctor&&!c->constructor)c->constructor=f;
         append_function(p,f);
@@ -459,8 +494,8 @@ Program parse_program(Arena*a,Lexer*l) {
     Program p={0};
     next_static_slot=0;
     while(l->cur.kind!=TOK_EOF){
-        if(l->cur.kind==TOK_CLASS){
-            Class*c=parse_class(a,l,&p);
+        if(l->cur.kind==TOK_CLASS||l->cur.kind==TOK_INTERFACE){
+            Class*c=parse_type_decl(a,l,&p);
             if(!p.classes)p.classes=c;else{Class*tail=p.classes;while(tail->next)tail=tail->next;tail->next=c;}
             continue;
         }

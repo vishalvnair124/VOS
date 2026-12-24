@@ -274,12 +274,34 @@ static bool overload_matches(EmitCtx*x,Function*f,ExprList*args,size_t*exact_cou
     return true;
 }
 
+static void append_interface_scope(Class*interface,Class**scopes,size_t*count,unsigned depth) {
+    if(depth>64){fprintf(stderr,"error: interface inheritance is too deep\n");exit(1);}
+    for(size_t i=0;i<*count;i++)if(scopes[i]==interface)return;
+    if(*count>=256){fprintf(stderr,"error: too many inherited interfaces\n");exit(1);}
+    scopes[(*count)++]=interface;
+    for(ClassBase*base=interface->interface_bases;base;base=base->next)
+        append_interface_scope(base->klass,scopes,count,depth+1);
+}
+
 static Function *resolve_overload(EmitCtx*x,Class*owner,Token name,ExprList*args,
                                   bool global_only,bool include_ancestors,bool constructor) {
     Function*best=NULL;size_t best_exact=0,best_defaults=SIZE_MAX,best_depth=SIZE_MAX;
     bool ambiguous=false;
-    size_t depth=0;
-    for(Class*scope=owner;;scope=include_ancestors&&scope?scope->base:NULL,depth++){
+    Class*scopes[256];size_t depths[256],scope_count=0;
+    if(global_only){scopes[scope_count]=NULL;depths[scope_count++]=0;}
+    else if(owner&&owner->is_interface){
+        append_interface_scope(owner,scopes,&scope_count,0);
+        for(size_t i=0;i<scope_count;i++)depths[i]=i;
+        if(!include_ancestors)scope_count=scope_count?1:0;
+    }else{
+        for(Class*scope=owner;scope;scope=include_ancestors?scope->base:NULL){
+            if(scope_count>=256){fprintf(stderr,"error: inheritance chain too deep\n");exit(1);}
+            scopes[scope_count]=scope;depths[scope_count]=scope_count;scope_count++;
+            if(!include_ancestors)break;
+        }
+    }
+    for(size_t si=0;si<scope_count;si++){
+        Class*scope=scopes[si];size_t depth=depths[si];
         for(Function*f=x->program->functions;f;f=f->next){
             if(global_only?f->owner!=NULL:f->owner!=scope)continue;
             if(!same_token(f->name,name))continue;
@@ -291,10 +313,10 @@ static Function *resolve_overload(EmitCtx*x,Class*owner,Token name,ExprList*args
                (exact==best_exact&&defaults==best_defaults&&depth<best_depth)){
                 best=f;best_exact=exact;best_defaults=defaults;best_depth=depth;ambiguous=false;
             }else if(exact==best_exact&&defaults==best_defaults&&depth==best_depth){
-                ambiguous=true;
+                if(!(same_token(f->ret_type,best->ret_type)&&params_same(f->params,best->params)))
+                    ambiguous=true;
             }
         }
-        if(global_only||!include_ancestors||!scope)break;
     }
     if(ambiguous){
         fprintf(stderr,"line %zu: ambiguous overload for '%.*s'\n",name.line,(int)name.len,name.start);exit(1);
@@ -711,6 +733,7 @@ static bool class_has_constructor(Program*p,Class*c) {
 
 static bool class_has_destructor(Program*p,Class*c) {
     for(Class*runtime=p->classes;runtime;runtime=runtime->next){
+        if(runtime->is_interface)continue;
         if(!is_subclass(runtime,c))continue;
         for(Class*k=runtime;k;k=k->base){
             if(k->destructor)return true;
@@ -746,6 +769,7 @@ static void emit_object_header(CodeBuf*cb,Class*c) {
 static void emit_new_object(EmitCtx*x,Expr*e) {
     Class*c=class_find(x->program,e->name);
     if(!c){fprintf(stderr,"line %zu: unknown class\n",e->name.line);exit(1);}
+    if(c->is_interface){fprintf(stderr,"line %zu: cannot instantiate an interface\n",e->name.line);exit(1);}
     emit_mmap(x->cb,class_size(c));
     emit_object_header(x->cb,c);
     emit_ctor_call(x,c,e->args);
@@ -771,22 +795,26 @@ static Function *effective_method(Program*p,Class*c,Class*stop,Function*signatur
 }
 
 static void emit_dynamic_method_call(EmitCtx*x,Function*m,Class*static_class) {
-    CodeBuf*cb=x->cb;size_t branch_patches[128],branch_count=0;Function*targets[128];
+    CodeBuf*cb=x->cb;
+    size_t branch_count=0;
+    size_t end_jumps[128];
     for(Class*c=x->program->classes;c;c=c->next){
+        if(c->is_interface)continue;
         if(c==static_class||!is_subclass(c,static_class))continue;
         Function*override=effective_method(x->program,c,static_class,m);
         if(!override||override==m)continue;
         if(branch_count>=128){fprintf(stderr,"error: too many method overrides\n");exit(1);}
-        emit_u8(cb,0x48);emit_u8(cb,0x81);emit_u8(cb,0x3F);emit_u32(cb,c->type_id);
-        branch_patches[branch_count]=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x84);emit_i32(cb,0);
-        targets[branch_count++]=override;
+        emit_u8(cb,0x81);emit_u8(cb,0x3F);emit_u32(cb,c->type_id);
+        size_t next=cb->len;
+        emit_u8(cb,0x0F);emit_u8(cb,0x85);emit_i32(cb,0);
+        emit_call_fixup(x,override);
+        end_jumps[branch_count++]=cb->len;
+        emit_u8(cb,0xE9);emit_i32(cb,0);
+        patch_jump(cb,next);
     }
-    emit_call_fixup(x,m);size_t end_jump=cb->len;emit_u8(cb,0xE9);emit_i32(cb,0);
-    for(size_t i=0;i<branch_count;i++){
-        patch_jump(cb,branch_patches[i]);emit_call_fixup(x,targets[i]);
-        size_t jump=cb->len;emit_u8(cb,0xE9);emit_i32(cb,0);patch_jump(cb,jump);
-    }
-    patch_jump(cb,end_jump);
+    if(m->is_abstract){emit_u8(cb,0x0F);emit_u8(cb,0x0B);}
+    else emit_call_fixup(x,m);
+    for(size_t i=0;i<branch_count;i++)patch_jump(cb,end_jumps[i]);
 }
 
 static void emit_method_call(EmitCtx*x,Expr*e) {
@@ -1078,6 +1106,7 @@ static void emit_array_init_loop(EmitCtx*x,Class*c,VSym*v,int32_t base_off,int32
 static void emit_array_init(EmitCtx*x,Expr*e,VSym*v) {
     Class*c=class_find(x->program,e->name);
     if(!c){fprintf(stderr,"line %zu: unknown array element class\n",e->name.line);exit(1);}
+    if(c->is_interface){fprintf(stderr,"line %zu: object arrays require a concrete class\n",e->name.line);exit(1);}
     emit_array_allocation_size(x,e->lhs,c,v->len_off);
     emit_store_rax_rbp(x->cb,v->off);
     emit_array_init_loop(x,c,v,v->off,v->len_off,0);
@@ -1147,6 +1176,7 @@ static void emit_destroy_pointer(EmitCtx*x,Class*c) {
     CodeBuf*cb=x->cb;size_t branches[128],count=0;Class*runtime[128];
     emit_store_rax_rbp(cb,SCRATCH_DTOR_PTR);
     for(Class*k=x->program->classes;k;k=k->next){
+        if(k->is_interface)continue;
         if(!is_subclass(k,c))continue;
         if(count>=128){fprintf(stderr,"error: too many runtime classes for destructor dispatch\n");exit(1);}
         emit_load_rax_rbp(cb,SCRATCH_DTOR_PTR);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
@@ -1480,6 +1510,7 @@ void compile_program(CodeBuf*c,Program*program,Arena*arena) {
         emit_u8(c,0x0F);emit_u8(c,0x05);
 
         for(Function*f=program->functions;f;f=f->next){
+            if(f->is_abstract)continue;
             if(ac>=128){fprintf(stderr,"error: too many functions\n");exit(1);}
             addrs[ac].function=f;addrs[ac].addr=c->len;ac++;
             SymTable st={0};

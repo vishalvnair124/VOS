@@ -6,29 +6,9 @@
 
 ## 1. Current Implementation Status (`vosc_boot`)
 
-* **Implemented:** `var`, `int`, `u64`, `return`, `print("...");`, integer literals, string literals (`\n`, `\t`, `\\`, `\"`), single-line comments (`//`), arithmetic (`+`, `-`, `*`, unary `-`), assignment (`=`), parentheses, mandatory `;`, `int main()`, raw x86_64 ELF64 output (`sys_write`, `sys_exit`).
+* **Implemented:** variables and functions; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; and Linux x86_64 ELF64 output.
 
-* **Pending (implement in this order):**
-
-   1. Built-in I/O input: `input()` / `input("prompt")` via raw Linux `sys_read`.
-
-   2. Control flow: `if`, `else`, `switch`, `case`, `default`, `while`, `do-while`, `for (i in a..b)`, `for (int i = 0; i < n; i++)`, `break`, `continue` + comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`) and logical ops (`&&`, `||`, `!`).
-
-   3. Extended operators: power (`^`), absolute value (`|x|`), bitwise ops (`&`, `|`, `xor`, `~`, `<<`, `>>`), compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `<<=`, `>>=`).
-
-   4. Multi-function support with parameters & default parameter values.
-
-   5. `--freestanding` mode (strip Linux syscalls for VishalOS bare-metal/QEMU).
-
-   6. Extended types: `void`, `bool`, `double`, `string`, `u8`, `u16`, `u32`, `usize`, pointers (`*T`, `*mmio T`, `*@dma T`).
-
-   7. Collections: arrays, dynamic lists, tuples, maps, sets, stacks, queues, ring buffers (`vring`), linked lists.
-
-   8. `struct` (`@packed`) and Java-style `class` (fields, constructors, methods, inheritance).
-
-   9. Module imports & foreign language package interop (`import`, `from`, `as`, `@ffi`).
-
-  10. Exception handling (`try`, `catch`, `finally`, `throw`, `throws`).
+* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; dynamic collection types; packed structs; module imports and foreign-language interop; and exception handling.
 
 ## 2. Lexical Rules
 
@@ -381,7 +361,37 @@ void write_reg(var u64 base_addr) {
 
 ### 8.3 Bootstrap OOP Support (Additive Update)
 
-The bootstrap compiler supports single inheritance, constructors, methods, destructors, member access control, method overriding, function and method overloading, and nested structs used as inline value fields. This section supplements the earlier roadmap and grammar; it does not remove those entries.
+The bootstrap compiler supports single class inheritance, constructors, methods, destructors, member access control, method overriding, function and method overloading, abstract interfaces, and nested structs used as inline value fields. This section supplements the earlier roadmap and grammar; it does not remove those entries.
+
+Hierarchical and multilevel class inheritance are supported: sibling classes may extend the same class, and a class may extend a derived class. Hybrid inheritance is supported by extending one class and implementing multiple interfaces. Interfaces may extend multiple interfaces; classes must provide public instance implementations for every inherited interface method. Interface-typed calls dispatch to the implementing class at runtime. Interface default methods and extending multiple classes are not supported.
+
+```vos
+interface Named {
+    string name();
+}
+
+interface Printable extends Named {
+    void show();
+}
+
+interface Identified {
+    int id();
+}
+
+class Record implements Printable, Identified {
+    public string name() {
+        return "record";
+    }
+
+    public void show() {
+        print("${this.name()}\\n");
+    }
+
+    public int id() {
+        return 1;
+    }
+}
+```
 
 Class members are `private` by default. `public` permits access from any code, while `protected` permits access in the declaring class and its subclasses. `private` permits access only in the declaring class. Access is checked at compile time for fields, methods, and constructors.
 
@@ -455,7 +465,7 @@ int main() {
 
 An owned object is destroyed when its declaring function returns or falls through; the runtime calls its destructor chain and releases the mmap allocation. Object arrays construct elements when created or grown, call destructors for removed elements, and destroy remaining elements before releasing their allocation at function exit. A destructor body is for cleanup; it is not a request to overwrite fields. The runtime releases the object's storage after its destructor returns. Struct-typed fields are inline values; class-typed fields are references and do not automatically transfer or release ownership. There is no explicit `delete` statement.
 
-The bootstrap subset supports one base class and up to six native function parameters (five explicit method parameters because the receiver occupies the first System V AMD64 argument register). Multiple inheritance, nested classes, struct methods, and user-managed lifetime operations are not supported by this compiler version.
+The bootstrap subset supports one base class plus multiple interfaces and up to six native function parameters (five explicit method parameters because the receiver occupies the first System V AMD64 argument register). Multiple class inheritance, interface default methods, nested classes, struct methods, and user-managed lifetime operations are not supported by this compiler version.
 
 ## 9. Built-in I/O (Hosted Mode & Freestanding)
 
@@ -577,7 +587,7 @@ class KernelPanicException extends Exception {
 ## 12. Formal Grammar Summary (EBNF)
 
 ```ebnf
-program        ::= import_stmt* (function_decl | class_decl | struct_decl | ffi_decl)* EOF ;
+program        ::= import_stmt* (function_decl | class_decl | interface_decl | struct_decl | ffi_decl)* EOF ;
 
 import_stmt    ::= "import" IDENT? (STRING_LIT | module_path) ("as" IDENT)? ";"
                  | "from" IDENT? (STRING_LIT | module_path) "import" IDENT ("," IDENT)* ";" ;
@@ -646,12 +656,14 @@ base_type      ::= "void" | "int" | "double" | "string" | "bool"
 The following productions extend the grammar above for the bootstrap OOP subset:
 
 ```ebnf
-class_decl       ::= "class" IDENT ("extends" IDENT)? "{" class_member* "}" ;
+class_decl       ::= "class" IDENT ("extends" IDENT)? ("implements" IDENT ("," IDENT)*)? "{" class_member* "}" ;
+interface_decl   ::= "interface" IDENT ("extends" IDENT ("," IDENT)*)? "{" interface_method* "}" ;
 class_member     ::= access_modifier? class_field
                    | access_modifier? nested_struct
                    | access_modifier? "override"? method_decl
                    | access_modifier? constructor_decl
                    | access_modifier? destructor_decl ;
+interface_method ::= "public"? type IDENT "(" param_list? ")" ";" ;
 access_modifier  ::= "public" | "private" | "protected" ;
 class_field      ::= "var" type IDENT ";" ;
 nested_struct    ::= "struct" IDENT "{" struct_field* "}" ;
@@ -665,7 +677,7 @@ argument_list    ::= expr ("," expr)* ;
 oop_stmt         ::= super_ctor_call | expr ";" ;
 ```
 
-Access defaults to `private`; an `override` modifier is valid only on a method with a matching inherited signature. Explicit constructor declarations may be overloaded. Default values are allowed only on trailing parameters.
+Class-member access defaults to `private`; an `override` modifier is valid only on a method matching an inherited class or interface signature. Interface methods are public abstract declarations and must be implemented by a public instance method on every concrete implementing class. Explicit constructor declarations may be overloaded. Default values are allowed only on trailing parameters.
 
 ## 13. Compiler Architecture, Execution Model & How to Run
 

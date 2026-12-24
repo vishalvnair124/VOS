@@ -27,7 +27,7 @@ The current implemented subset includes:
 - Variables, primitive types, functions, parameters, defaults, and overloads.
 - Arithmetic, power, comparisons, boolean and bitwise operators, casts, and string interpolation.
 - `print`, `input`, conditionals, switch, loops, `break`, and `continue`.
-- Classes, fields, constructors/destructors, methods, single inheritance, access modifiers, and `super`.
+- Classes, fields, constructors/destructors, methods, single class inheritance (including hierarchical and multilevel chains), hybrid class/interface inheritance, multiple abstract interfaces, access modifiers, and `super`.
 - Fixed/native arrays and class-object arrays, including resize and destructor behavior.
 - Linux x86-64 machine-code and ELF64 output.
 
@@ -43,7 +43,7 @@ accepted or consumed by the lexer/parser, but its full language behavior is not 
 | Implemented | `var`, `const`, `static`, `void`, `int`, `double`, `string`, `bool`, `u8`, `u16`, `u32`, `u64`, `usize` |
 | Implemented | `return`, `print`, `input` |
 | Implemented | `if`, `else`, `switch`, `case`, `default`, `while`, `do`, `for`, `in`, `break`, `continue` |
-| Implemented | `class`, `struct`, `public`, `private`, `protected`, `override`, `this`, `extends`, `super`, `new` |
+| Implemented | `class`, `interface`, `implements`, `struct`, `public`, `private`, `protected`, `override`, `this`, `extends`, `super`, `new` |
 | Implemented | `true`, `false`, `null`, `xor` |
 | Recognized/stub only | `try`, `catch`, `finally`, `throw`, `throws`, `import`, `from`, `as` |
 

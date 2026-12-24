@@ -1,0 +1,76 @@
+class Base {
+    protected var int level;
+
+    public Base(var int level = 1) {
+        this.level = level;
+    }
+
+    public int identify() {
+        return 10;
+    }
+}
+
+class Middle extends Base {
+    public Middle(var int level = 2) {
+        super(level);
+    }
+
+    public override int identify() {
+        return 20;
+    }
+
+    public int middleLevel() {
+        return this.level;
+    }
+}
+
+class Leaf extends Middle {
+    public Leaf(var int level = 3) {
+        super(level);
+    }
+
+    public override int identify() {
+        return 30;
+    }
+
+    public int leafLevel() {
+        return this.level;
+    }
+}
+
+class Sibling extends Base {
+    public Sibling(var int level = 4) {
+        super(level);
+    }
+
+    public override int identify() {
+        return 40;
+    }
+
+    public int siblingLevel() {
+        return this.level;
+    }
+}
+
+int main() {
+    var Base middleObject = new Middle();
+    var Base leafObject = new Leaf();
+    var Base siblingObject = new Sibling();
+
+    var Middle middle = new Middle();
+    var Leaf leaf = new Leaf();
+    var Sibling sibling = new Sibling();
+
+    if (middleObject.identify() != 20) { return 1; }
+    if (leafObject.identify() != 30) { return 2; }
+    if (siblingObject.identify() != 40) { return 3; }
+    if (middle.identify() != 20) { return 4; }
+    if (leaf.identify() != 30) { return 5; }
+    if (sibling.identify() != 40) { return 6; }
+    if (middle.middleLevel() != 2) { return 7; }
+    if (leaf.leafLevel() != 3) { return 8; }
+    if (sibling.siblingLevel() != 4) { return 9; }
+
+    print("hierarchical and multilevel inheritance pass\n");
+    return 42;
+}
