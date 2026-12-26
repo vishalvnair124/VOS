@@ -1,0 +1,7 @@
+int main() {
+    var tuple pair = new tuple(7, 11);
+    if (pair[0] != 7) { return 1; }
+    if (pair[1] != 11) { return 2; }
+    print("tuple pass\n");
+    return 42;
+}

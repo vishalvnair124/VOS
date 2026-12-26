@@ -238,7 +238,42 @@ for (int i = 0; i < 10; i++) {
 }
 ```
 
-## 7. Collections, Data Structures & Pointers (planned)
+## 7. Collections, Data Structures & Pointers
+
+The Stage 1 bootstrap supports fixed/native arrays and built-in collection handles. Collection
+handles use a compact 32-byte header plus a fixed mmap-backed storage block. This keeps indexing
+and queue/list operations allocation-free after construction.
+
+```vos
+var list nums = new list();
+nums.append(10);
+nums.append(20);
+nums.set(1, 12);
+var int value = nums[1];
+
+var tuple pair = new tuple(7, 11);
+pair.set(1, 13);
+
+var stack work = new stack();
+work.push(9);
+var int top = work.pop();
+
+var queue tasks = new queue();
+tasks.enqueue(21);
+var int next = tasks.dequeue();
+
+var map scores = new map();
+scores.put(1, 40);
+var int score = scores.get(1);
+
+var set ids = new set();
+ids.add(3);
+
+var circular_queue cq = new circular_queue(64);
+var vring ring = new vring(64);
+var linked_list links = new linked_list();
+var circular_linked_list circle = new circular_linked_list();
+```
 
 ### 7.1 Arrays, Lists, Tuples, Maps & Sets
 

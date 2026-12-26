@@ -51,7 +51,7 @@ bool tok_eq(Token token, const char *text);
 typedef enum {
     EXPR_INT, EXPR_FLOAT, EXPR_STR, EXPR_BOOL, EXPR_NULL, EXPR_VAR, EXPR_UNARY,
     EXPR_BIN, EXPR_ABS, EXPR_CALL, EXPR_INPUT, EXPR_CAST, EXPR_MEMBER, EXPR_INDEX,
-    EXPR_NEW_OBJECT, EXPR_NEW_ARRAY
+    EXPR_NEW_OBJECT, EXPR_NEW_ARRAY, EXPR_NEW_COLLECTION
 } ExprKind;
 
 typedef struct Expr Expr;
@@ -146,6 +146,12 @@ bool same_token(Token a, Token b);
 bool params_same(Param *a, Param *b);
 Struct *struct_find_decl(Program *program, Class *owner, Token name);
 bool is_subclass(Class *child, Class *base);
+typedef enum {
+    COLLECTION_NONE, COLLECTION_LIST, COLLECTION_TUPLE, COLLECTION_MAP, COLLECTION_SET,
+    COLLECTION_STACK, COLLECTION_QUEUE, COLLECTION_CIRCULAR_QUEUE, COLLECTION_VRING,
+    COLLECTION_RING, COLLECTION_LINKED_LIST, COLLECTION_CIRCULAR_LINKED_LIST
+} CollectionKind;
+CollectionKind collection_kind(Token name);
 
 typedef struct { uint8_t *buf; size_t len, cap; } CodeBuf;
 void compile_program(CodeBuf *code, Program *program, Arena *arena);

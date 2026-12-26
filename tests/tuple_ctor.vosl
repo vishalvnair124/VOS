@@ -1,0 +1,5 @@
+int main() {
+    var tuple pair = new tuple(7, 11);
+    print("tuple ctor\n");
+    return 42;
+}

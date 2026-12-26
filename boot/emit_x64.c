@@ -13,7 +13,11 @@ static void emit_u64(CodeBuf*c,uint64_t v){for(int i=0;i<8;i++)emit_u8(c,(uint8_
 #define MAX_SYMS 128
 #define MAX_STRINGS 128
 #define MAX_INPUT_TEMPS 48
-typedef struct { const char*name; size_t len; int32_t off,len_off; Token type; bool is_object,is_array,is_owned; } VSym;
+typedef struct {
+    const char*name; size_t len; int32_t off,len_off;
+    Token type, element_type, key_type;
+    bool is_object,is_array,is_owned;
+} VSym;
 typedef struct { VSym items[MAX_SYMS]; size_t count; int32_t next_off; } SymTable;
 static Class *class_find(Program*p,Token name) {
     for(Class*c=p->classes;c;c=c->next)
@@ -64,6 +68,13 @@ typedef struct {
 #define SCRATCH_ARRAY_INDEX 8032
 #define SCRATCH_ARRAY_NEWBASE 8040
 #define SCRATCH_DTOR_PTR 8048
+#define SCRATCH_COLL_PTR 8056
+#define SCRATCH_COLL_INDEX 8064
+#define SCRATCH_COLL_VALUE 8072
+#define SCRATCH_COLL_VALUE2 8080
+#define SCRATCH_COLL_CAP 8088
+#define SCRATCH_COLL_FOUND 8096
+#define MAX_COLLECTION_ITEMS 65536
 
 static int32_t input_temp_offset(EmitCtx*x,Expr*e) {
     for(size_t i=0;i<x->input_count;i++)if(x->input_exprs[i]==e)return x->input_offsets[i];
@@ -166,6 +177,56 @@ static Token builtin_type(TokenKind kind) {
     return t;
 }
 
+static Token collection_receiver_type(EmitCtx*x,Expr*e) {
+    if(!e)return (Token){0};
+    if(e->kind==EXPR_NEW_COLLECTION)return e->name;
+    if(e->kind==EXPR_VAR){
+        Field*f=x->current_class?field_find(x->current_class,e->name):NULL;
+        if(f)return f->type;
+        VSym*v=sym_find(x->st,e->name);
+        return v?v->type:(Token){0};
+    }
+    if(e->kind==EXPR_MEMBER){
+        Field*f=field_find_for_expr(x,e->lhs,e->name);
+        return f?f->type:(Token){0};
+    }
+    return (Token){0};
+}
+
+static Token collection_value_type(EmitCtx*x,Expr*receiver) {
+    if(!receiver)return (Token){0};
+    if(receiver->kind==EXPR_NEW_COLLECTION){
+        if(collection_kind(receiver->name)==COLLECTION_TUPLE&&receiver->args)
+            return expr_type(x,receiver->args->expr);
+        return (Token){0};
+    }
+    if(receiver->kind==EXPR_VAR){
+        VSym*v=sym_find(x->st,receiver->name);
+        if(v)return v->element_type;
+    }
+    return (Token){0};
+}
+
+static Token collection_method_type(EmitCtx*x,Expr*e) {
+    CollectionKind kind=collection_kind(collection_receiver_type(x,e->lhs));
+    Token name=e->name;
+    if(tok_eq(name,"size"))return builtin_type(TOK_INT_TYPE);
+    if(tok_eq(name,"empty")||tok_eq(name,"contains")||tok_eq(name,"add")||
+       tok_eq(name,"append")||tok_eq(name,"prepend")||tok_eq(name,"push")||
+       tok_eq(name,"enqueue")||tok_eq(name,"set")||tok_eq(name,"put")||
+       tok_eq(name,"rotate"))return builtin_type(TOK_BOOL);
+    if(tok_eq(name,"get")||tok_eq(name,"peek")||tok_eq(name,"pop")||
+       tok_eq(name,"dequeue")||tok_eq(name,"first")||tok_eq(name,"last"))
+        return collection_value_type(x,e->lhs);
+    if(tok_eq(name,"remove")){
+        if(kind==COLLECTION_LIST||kind==COLLECTION_LINKED_LIST||
+           kind==COLLECTION_CIRCULAR_LINKED_LIST)
+            return collection_value_type(x,e->lhs);
+        return builtin_type(TOK_BOOL);
+    }
+    return (Token){0};
+}
+
 static Token expr_type(EmitCtx*x,Expr*e) {
     if(!e)return (Token){0};
     switch(e->kind){
@@ -181,14 +242,22 @@ static Token expr_type(EmitCtx*x,Expr*e) {
             }
             VSym*v=sym_find(x->st,e->name);return v?v->type:(Token){0};
         }
-        case EXPR_NEW_OBJECT:case EXPR_NEW_ARRAY:return e->name;
-        case EXPR_INDEX:return expr_type(x,e->lhs);
+        case EXPR_NEW_OBJECT:case EXPR_NEW_ARRAY:case EXPR_NEW_COLLECTION:return e->name;
+        case EXPR_INDEX:{
+            CollectionKind kind=collection_kind(collection_receiver_type(x,e->lhs));
+            if(kind==COLLECTION_LIST||kind==COLLECTION_TUPLE||
+               kind==COLLECTION_LINKED_LIST||kind==COLLECTION_CIRCULAR_LINKED_LIST)
+                return collection_value_type(x,e->lhs);
+            return expr_type(x,e->lhs);
+        }
         case EXPR_MEMBER:{
             Field*f=field_find_for_expr(x,e->lhs,e->name);
             return f?f->type:(Token){0};
         }
         case EXPR_CALL:{
             if(e->lhs){
+                if(collection_kind(collection_receiver_type(x,e->lhs))!=COLLECTION_NONE)
+                    return collection_method_type(x,e);
                 if(e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER){
                     Function*f=resolve_overload(x,x->current_class?x->current_class->base:NULL,e->name,e->args,false,true,false);
                     return f?f->ret_type:(Token){0};
@@ -777,7 +846,332 @@ static void emit_new_object(EmitCtx*x,Expr*e) {
 
 static void emit_resize_array(EmitCtx*,Expr*);
 static void emit_destroy_pointer(EmitCtx*,Class*);
+static void emit_load_rax_rbp(CodeBuf*,int32_t);
+static void emit_mmap_rsi(CodeBuf*);
 
+static size_t collection_stride(CollectionKind kind) {
+    return kind==COLLECTION_MAP?16:8;
+}
+
+static bool collection_is_ring(CollectionKind kind) {
+    return kind==COLLECTION_QUEUE||kind==COLLECTION_CIRCULAR_QUEUE||
+           kind==COLLECTION_VRING||kind==COLLECTION_RING||
+           kind==COLLECTION_CIRCULAR_LINKED_LIST;
+}
+
+static bool collection_is_indexable(CollectionKind kind) {
+    return kind==COLLECTION_LIST||kind==COLLECTION_TUPLE||
+           kind==COLLECTION_LINKED_LIST||kind==COLLECTION_CIRCULAR_LINKED_LIST;
+}
+
+static size_t expr_args_count(ExprList*args) {
+    size_t count=0;for(;args;args=args->next)count++;return count;
+}
+
+static void emit_exit_failure(CodeBuf*cb) {
+    emit_u8(cb,0xB8);emit_u32(cb,60);
+    emit_u8(cb,0xBF);emit_u32(cb,1);
+    emit_u8(cb,0x0F);emit_u8(cb,0x05);
+    emit_u8(cb,0x0F);emit_u8(cb,0x0B);
+}
+
+static size_t emit_jcc(CodeBuf*cb,uint8_t condition) {
+    size_t pos=cb->len;
+    emit_u8(cb,0x0F);emit_u8(cb,condition);
+    emit_i32(cb,0);return pos;
+}
+
+static size_t emit_jmp(CodeBuf*cb) {
+    size_t pos=cb->len;
+    emit_u8(cb,0xE9);emit_i32(cb,0);return pos;
+}
+
+static void emit_collection_field_load(EmitCtx*x,uint8_t offset) {
+    emit_load_rax_rbp(x->cb,SCRATCH_COLL_PTR);
+    emit_u8(x->cb,0x48);emit_u8(x->cb,0x8B);emit_u8(x->cb,0x40);emit_u8(x->cb,offset);
+}
+
+static void emit_collection_field_store(EmitCtx*x,uint8_t offset) {
+    CodeBuf*cb=x->cb;
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_COLL_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x42);emit_u8(cb,offset);
+}
+
+static void emit_collection_field_immediate(EmitCtx*x,uint8_t offset,uint32_t value) {
+    CodeBuf*cb=x->cb;
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_COLL_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x42);emit_u8(cb,offset);emit_u32(cb,value);
+}
+
+static void emit_collection_slot_address(EmitCtx*x,CollectionKind kind,int32_t index_off) {
+    CodeBuf*cb=x->cb;size_t stride=collection_stride(kind);
+    emit_u8(cb,0x4C);emit_u8(cb,0x8B);emit_u8(cb,0x9D);emit_i32(cb,-SCRATCH_COLL_PTR);
+    emit_u8(cb,0x49);emit_u8(cb,0x8B);emit_u8(cb,0x53);emit_u8(cb,24);
+    emit_load_rax_rbp(cb,index_off);
+    if(collection_is_ring(kind)){
+        emit_u8(cb,0x49);emit_u8(cb,0x8B);emit_u8(cb,0x4B);emit_u8(cb,16);
+        emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC8);
+        emit_u8(cb,0x4D);emit_u8(cb,0x8B);emit_u8(cb,0x43);emit_u8(cb,8);
+        emit_u8(cb,0x4C);emit_u8(cb,0x39);emit_u8(cb,0xC0);
+        size_t wrapped=emit_jcc(cb,0x82);
+        emit_u8(cb,0x4C);emit_u8(cb,0x29);emit_u8(cb,0xC0);
+        patch_jump(cb,wrapped);
+    }
+    emit_u8(cb,0x48);emit_u8(cb,0xC1);emit_u8(cb,0xE0);emit_u8(cb,(uint8_t)(stride==16?4:3));
+    emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC2);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xD0);
+}
+
+static void emit_collection_index_guard(EmitCtx*x,int32_t index_off) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,index_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    size_t negative=emit_jcc(cb,0x8C);
+    emit_u8(cb,0x50);emit_collection_field_load(x,0);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t outside=emit_jcc(cb,0x83);
+    size_t good=emit_jmp(cb);
+    patch_jump(cb,negative);
+    emit_exit_failure(cb);
+    patch_jump(cb,outside);
+    emit_exit_failure(cb);
+    patch_jump(cb,good);
+}
+
+static void emit_collection_index_address(EmitCtx*x,Expr*base,Expr*index,CollectionKind kind) {
+    CodeBuf*cb=x->cb;
+    emit_expr(x,index);emit_u8(cb,0x50);
+    emit_expr(x,base);emit_u8(cb,0x50);
+    emit_u8(cb,0x58);emit_store_rax_rbp(cb,SCRATCH_COLL_PTR);
+    emit_u8(cb,0x58);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+    emit_collection_index_guard(x,SCRATCH_COLL_INDEX);
+    emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+}
+
+static void emit_collection_new(EmitCtx*x,Expr*e) {
+    CodeBuf*cb=x->cb;
+    CollectionKind kind=collection_kind(e->name);
+    size_t argc=expr_args_count(e->args),stride=collection_stride(kind);
+    bool bounded=kind==COLLECTION_CIRCULAR_QUEUE||kind==COLLECTION_VRING||kind==COLLECTION_RING;
+    if(kind==COLLECTION_TUPLE){
+        if(argc>MAX_COLLECTION_ITEMS){fprintf(stderr,"line %zu: tuple exceeds the collection size limit\n",e->name.line);exit(1);}
+        for(ExprList*a=e->args;a;a=a->next){emit_expr(x,a->expr);emit_u8(cb,0x50);}
+        size_t bytes=argc?argc*stride:8;
+        emit_mmap(cb,bytes);emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_mmap(cb,32);emit_store_rax_rbp(cb,SCRATCH_COLL_PTR);
+        emit_collection_field_immediate(x,0,(uint32_t)argc);
+        emit_collection_field_immediate(x,8,(uint32_t)argc);
+        emit_collection_field_immediate(x,16,0);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);emit_collection_field_store(x,24);
+        for(size_t i=argc;i>0;i--){
+            emit_u8(cb,0x58);
+            emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE);
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+            if(i>1){emit_u8(cb,0x48);emit_u8(cb,0x05);emit_u32(cb,(uint32_t)((i-1)*stride));}
+            emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+            emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x01);
+        }
+        emit_load_rax_rbp(cb,SCRATCH_COLL_PTR);
+        return;
+    }
+    if(bounded){
+        if(argc!=1){fprintf(stderr,"line %zu: %.*s requires one positive capacity argument\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
+        emit_expr(x,e->args->expr);emit_store_rax_rbp(cb,SCRATCH_COLL_CAP);
+        emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t zero=emit_jcc(cb,0x84);
+        emit_u8(cb,0x48);emit_u8(cb,0x3D);emit_u32(cb,MAX_COLLECTION_ITEMS);
+        size_t too_large=emit_jcc(cb,0x87);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);
+        emit_u8(cb,0x48);emit_u8(cb,0xC1);emit_u8(cb,0xE0);emit_u8(cb,(uint8_t)(stride==16?4:3));
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC6);emit_mmap_rsi(cb);
+        emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t mapped=emit_jcc(cb,0x89);
+        emit_exit_failure(cb);patch_jump(cb,mapped);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        size_t allocation_done=emit_jmp(cb);
+        patch_jump(cb,zero);emit_exit_failure(cb);
+        patch_jump(cb,too_large);emit_exit_failure(cb);
+        patch_jump(cb,allocation_done);
+    }else{
+        if(argc){fprintf(stderr,"line %zu: %.*s takes no constructor arguments\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
+        emit_mmap(cb,(uint64_t)MAX_COLLECTION_ITEMS*stride);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_u8(cb,0x48);emit_u8(cb,0xB8);emit_u64(cb,MAX_COLLECTION_ITEMS);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_CAP);
+    }
+    emit_mmap(cb,32);emit_store_rax_rbp(cb,SCRATCH_COLL_PTR);
+    emit_collection_field_immediate(x,0,0);
+    emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_collection_field_store(x,8);
+    emit_collection_field_immediate(x,16,0);
+    emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);emit_collection_field_store(x,24);
+    emit_load_rax_rbp(cb,SCRATCH_COLL_PTR);
+}
+
+static void emit_collection_set_bool(CodeBuf*cb,uint32_t value) {
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,value);
+}
+
+static void emit_collection_find(EmitCtx*x,CollectionKind kind,bool map_key) {
+    CodeBuf*cb=x->cb;
+    emit_collection_field_immediate(x,0x7f,0); /* replaced below: initialize scratch index */
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_FOUND);emit_u32(cb,0);
+    size_t loop=cb->len;
+    emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+    emit_collection_field_load(x,0);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t end=emit_jcc(cb,0x8D);
+    emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+    if(map_key){
+        /* Map keys occupy the first word of each pair. */
+    }
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_VALUE);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t match=emit_jcc(cb,0x84);
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+    size_t again=emit_jmp(cb);patch_jump(cb,again);patch_jump(cb,end);
+    size_t not_found=emit_jmp(cb);
+    patch_jump(cb,match);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_FOUND);emit_u32(cb,1);
+    size_t finish=emit_jmp(cb);
+    patch_jump(cb,not_found);patch_jump(cb,finish);
+}
+
+static void emit_collection_shift_remove(EmitCtx*x,CollectionKind kind,bool two_words) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);emit_store_rax_rbp(cb,SCRATCH_COLL_CAP);
+    emit_u8(cb,0x58);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+    size_t loop=cb->len;
+    emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_u8(cb,0x50);
+    emit_collection_field_load(x,0);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t done=emit_jcc(cb,0x8D);
+    emit_collection_slot_address(x,kind,SCRATCH_COLL_CAP);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC2);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x02);emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE);
+    if(two_words){
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x42);emit_u8(cb,8);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+    }
+    emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC2);
+    emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+    if(two_words){
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x42);emit_u8(cb,8);
+    }
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_CAP);
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+    size_t again=emit_jmp(cb);patch_jump(cb,again);patch_jump(cb,done);
+    emit_collection_field_load(x,0);
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+    emit_collection_field_store(x,0);
+}
+
+static void emit_collection_argument_setup(EmitCtx*x,Expr*e,size_t argc) {
+    CodeBuf*cb=x->cb;
+    emit_expr(x,e->lhs);emit_u8(cb,0x50);
+    for(ExprList*a=e->args;a;a=a->next){emit_expr(x,a->expr);emit_u8(cb,0x50);}
+    for(size_t i=argc;i>0;i--){
+        emit_u8(cb,0x58);
+        emit_store_rax_rbp(cb,i==1?SCRATCH_COLL_VALUE:
+                           i==2?SCRATCH_COLL_VALUE2:SCRATCH_COLL_VALUE2);
+    }
+    emit_u8(cb,0x58);emit_store_rax_rbp(cb,SCRATCH_COLL_PTR);
+}
+
+static void emit_collection_append(EmitCtx*x,CollectionKind kind,bool prepend,bool bounded) {
+    CodeBuf*cb=x->cb;
+    if(prepend&&kind!=COLLECTION_CIRCULAR_LINKED_LIST){
+        emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x85);emit_jcc(cb,0x84);
+        /* Replaced by a signed-safe conditional branch below. */
+        cb->len-=6;
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t done=emit_jcc(cb,0x84);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_CAP);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_CAP);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_VALUE2);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x08);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        size_t again=emit_jmp(cb);patch_jump(cb,again);patch_jump(cb,done);
+    }
+    if(prepend&&kind==COLLECTION_CIRCULAR_LINKED_LIST){
+        emit_collection_field_load(x,16);
+        emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t nonzero=emit_jcc(cb,0x85);
+        emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        size_t ready=emit_jmp(cb);
+        patch_jump(cb,nonzero);
+        emit_collection_field_load(x,16);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        patch_jump(cb,ready);emit_collection_field_store(x,16);
+    }
+    if(bounded){
+        emit_collection_field_load(x,0);emit_u8(cb,0x50);
+        emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t has_space=emit_jcc(cb,0x82);
+        emit_collection_set_bool(cb,0);
+        size_t full=emit_jmp(cb);patch_jump(cb,has_space);
+        if(prepend)emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        else emit_collection_field_load(x,0);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC2);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+        emit_collection_field_store(x,0);emit_collection_set_bool(cb,1);
+        patch_jump(cb,full);
+        return;
+    }
+    if(!prepend)emit_collection_field_load(x,0);
+    emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+    emit_collection_field_load(x,0);emit_u8(cb,0x50);
+    emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t has_space=emit_jcc(cb,0x82);
+    emit_exit_failure(cb);patch_jump(cb,has_space);
+    if(prepend&&kind==COLLECTION_CIRCULAR_LINKED_LIST){
+        emit_collection_field_load(x,16);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+    }else if(prepend){
+        emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_CAP);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t done=emit_jcc(cb,0x84);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_VALUE2);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_VALUE2);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x08);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_CAP);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        size_t again=emit_jmp(cb);patch_jump(cb,again);patch_jump(cb,done);
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+    }
+    emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC2);
+    emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+    emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+    emit_collection_field_store(x,0);
+    emit_collection_set_bool(cb,1);
+}
 static Function *find_method_signature(Program*p,Class*c,Function*signature) {
     for(Function*f=p->functions;f;f=f->next)
         if(f->owner==c&&!f->is_constructor&&!f->is_destructor&&
@@ -817,7 +1211,355 @@ static void emit_dynamic_method_call(EmitCtx*x,Function*m,Class*static_class) {
     for(size_t i=0;i<branch_count;i++)patch_jump(cb,end_jumps[i]);
 }
 
+static void emit_collection_method_call(EmitCtx*x,Expr*e,CollectionKind kind) {
+    CodeBuf*cb=x->cb;
+    size_t argc=expr_args_count(e->args);
+
+    emit_expr(x,e->lhs);
+    emit_store_rax_rbp(cb,SCRATCH_COLL_PTR);
+
+    if(argc>=1){emit_expr(x,e->args->expr);emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE);}
+    if(argc>=2){emit_expr(x,e->args->next->expr);emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);}
+
+    if(tok_eq(e->name,"size")){
+        emit_collection_field_load(x,0);return;
+    }
+    if(tok_eq(e->name,"empty")){
+        emit_collection_field_load(x,0);
+        emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        emit_u8(cb,0x0F);emit_u8(cb,0x94);emit_u8(cb,0xC0);
+        emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xB6);emit_u8(cb,0xC0);return;
+    }
+    if(tok_eq(e->name,"get")||tok_eq(e->name,"peek")||
+       tok_eq(e->name,"first")||tok_eq(e->name,"last")){
+        if(kind==COLLECTION_MAP && argc==1){
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_FOUND);emit_u32(cb,0);
+            size_t loop=cb->len;
+            emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+            emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+            emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+            size_t end=emit_jcc(cb,0x8D);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_VALUE2);
+            emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+            size_t match=emit_jcc(cb,0x84);
+            emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+            size_t back=cb->len;emit_u8(cb,0xE9);emit_i32(cb,(int32_t)(loop-(back+4)));
+            patch_jump(cb,end);emit_u8(cb,0x31);emit_u8(cb,0xC0);
+            size_t notfound=emit_jmp(cb);patch_jump(cb,match);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x40);emit_u8(cb,8);
+            patch_jump(cb,notfound);return;
+        }else if(argc==1){
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+            emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+            emit_collection_index_guard(x,SCRATCH_COLL_INDEX);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        }else if(tok_eq(e->name,"peek") &&
+                 (kind==COLLECTION_STACK||kind==COLLECTION_QUEUE||
+                  kind==COLLECTION_CIRCULAR_QUEUE||kind==COLLECTION_VRING||
+                  kind==COLLECTION_RING)){
+            if(kind==COLLECTION_STACK){
+                emit_collection_field_load(x,0);
+                emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+                size_t empty=emit_jcc(cb,0x84);
+                emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+                emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+                emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+                emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+                size_t done=emit_jmp(cb);patch_jump(cb,empty);
+                emit_u8(cb,0x31);emit_u8(cb,0xC0);patch_jump(cb,done);return;
+            }
+            emit_collection_field_load(x,0);
+            emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+            size_t empty=emit_jcc(cb,0x84);
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+            size_t done=emit_jmp(cb);patch_jump(cb,empty);
+            emit_u8(cb,0x31);emit_u8(cb,0xC0);patch_jump(cb,done);return;
+        }else if(tok_eq(e->name,"first")||tok_eq(e->name,"last")){
+            emit_collection_field_load(x,0);
+            emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+            size_t empty=emit_jcc(cb,0x84);
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,0);
+            if(tok_eq(e->name,"last")){
+                emit_collection_field_load(x,0);
+                emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+            }
+            emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+            size_t done=emit_jmp(cb);patch_jump(cb,empty);
+            emit_u8(cb,0x31);emit_u8(cb,0xC0);patch_jump(cb,done);return;
+        }else{
+            fprintf(stderr,"line %zu: invalid collection getter\n",e->name.line);exit(1);
+        }
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);return;
+    }
+
+    if(tok_eq(e->name,"set")||tok_eq(e->name,"resize")){
+        if(argc!=2 && tok_eq(e->name,"set")){
+            fprintf(stderr,"line %zu: set expects an index and value\n",e->name.line);exit(1);
+        }
+        if(tok_eq(e->name,"set")){
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+            emit_collection_index_guard(x,SCRATCH_COLL_INDEX);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+            emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+            emit_collection_set_bool(cb,1);return;
+        }
+    }
+
+    if(tok_eq(e->name,"resize")){
+        if(argc!=1){fprintf(stderr,"line %zu: resize expects one size argument\n",e->name.line);exit(1);}
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t negative=emit_jcc(cb,0x8C);
+        emit_collection_field_load(x,8);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);
+        emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t too_large=emit_jcc(cb,0x87);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_collection_field_store(x,0);
+        emit_collection_set_bool(cb,1);
+        size_t done=emit_jmp(cb);
+        patch_jump(cb,negative);emit_exit_failure(cb);
+        patch_jump(cb,too_large);emit_exit_failure(cb);
+        patch_jump(cb,done);return;
+    }
+
+    if(tok_eq(e->name,"put")){
+        if(kind!=COLLECTION_MAP||argc!=2){fprintf(stderr,"line %zu: put expects a key and value on a map\n",e->name.line);exit(1);}
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_store_rax_rbp(cb,SCRATCH_COLL_FOUND);
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t end=emit_jcc(cb,0x8D);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_FOUND);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t match=emit_jcc(cb,0x84);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+        size_t back=cb->len;emit_u8(cb,0xE9);emit_i32(cb,(int32_t)(loop-(back+4)));
+        patch_jump(cb,match);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x40);emit_u8(cb,8);
+        emit_collection_set_bool(cb,1);size_t put_done=emit_jmp(cb);
+        patch_jump(cb,end);
+        emit_collection_field_load(x,0);emit_u8(cb,0x50);
+        emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t full=emit_jcc(cb,0x83);
+        emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_FOUND);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x40);emit_u8(cb,8);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);emit_collection_field_store(x,0);
+        emit_collection_set_bool(cb,1);size_t append_done=emit_jmp(cb);
+        patch_jump(cb,full);emit_collection_set_bool(cb,0);
+        patch_jump(cb,append_done);patch_jump(cb,put_done);return;
+    }
+
+    if(tok_eq(e->name,"remove")){
+        if(argc!=1){fprintf(stderr,"line %zu: remove expects one argument\n",e->name.line);exit(1);}
+        if(kind==COLLECTION_MAP||kind==COLLECTION_SET){
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_store_rax_rbp(cb,SCRATCH_COLL_FOUND);
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+            size_t loop=cb->len;
+            emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+            emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+            emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+            size_t end=emit_jcc(cb,0x8D);
+            emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_FOUND);
+            emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+            size_t match=emit_jcc(cb,0x84);
+            emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+            size_t back=cb->len;emit_u8(cb,0xE9);emit_i32(cb,(int32_t)(loop-(back+4)));
+            patch_jump(cb,end);emit_collection_set_bool(cb,0);size_t miss_done=emit_jmp(cb);
+            patch_jump(cb,match);
+            emit_collection_shift_remove(x,kind,kind==COLLECTION_MAP);
+            emit_collection_set_bool(cb,1);patch_jump(cb,miss_done);return;
+        }
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_collection_index_guard(x,SCRATCH_COLL_INDEX);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+        emit_collection_shift_remove(x,kind,false);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);return;
+    }
+
+    if(tok_eq(e->name,"add")&&kind==COLLECTION_SET){
+        if(argc!=1){fprintf(stderr,"line %zu: set add expects one value\n",e->name.line);exit(1);}
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t end=emit_jcc(cb,0x8D);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_VALUE);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t match=emit_jcc(cb,0x84);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+        size_t back=cb->len;emit_u8(cb,0xE9);emit_i32(cb,(int32_t)(loop-(back+4)));
+        patch_jump(cb,end);
+        emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_collection_field_load(x,0);emit_u8(cb,0x50);
+        emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t full=emit_jcc(cb,0x83);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);emit_collection_field_store(x,0);
+        emit_collection_set_bool(cb,1);size_t add_done=emit_jmp(cb);
+        patch_jump(cb,full);emit_collection_set_bool(cb,0);
+        patch_jump(cb,match);emit_collection_set_bool(cb,0);
+        patch_jump(cb,add_done);return;
+    }
+
+    if(tok_eq(e->name,"add")||tok_eq(e->name,"append")||
+       tok_eq(e->name,"prepend")||tok_eq(e->name,"push")||tok_eq(e->name,"enqueue")){
+        if(argc!=1){fprintf(stderr,"line %zu: collection operation expects one value\n",e->name.line);exit(1);}
+        bool bounded=(kind==COLLECTION_CIRCULAR_QUEUE||kind==COLLECTION_VRING||kind==COLLECTION_RING);
+        emit_collection_field_load(x,0);emit_u8(cb,0x50);
+        emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t has_space=emit_jcc(cb,0x82);
+        size_t bounded_done=SIZE_MAX;
+        if(bounded){
+            emit_collection_set_bool(cb,0);
+            bounded_done=emit_jmp(cb);
+            patch_jump(cb,has_space);
+            emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        }
+        else{emit_exit_failure(cb);patch_jump(cb,has_space);emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);}
+
+        if(tok_eq(e->name,"prepend")){
+            if(kind==COLLECTION_CIRCULAR_LINKED_LIST){
+                emit_collection_field_load(x,16);emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+                size_t zero=emit_jcc(cb,0x84);
+                emit_collection_field_load(x,16);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+                size_t ready=emit_jmp(cb);patch_jump(cb,zero);
+                emit_u8(cb,0x31);emit_u8(cb,0xC0);patch_jump(cb,ready);
+                emit_collection_field_store(x,16);
+                emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+            }else{
+                emit_collection_field_load(x,0);
+                emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+                emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+                size_t loop=cb->len;
+                emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+                emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+                size_t done_shift=emit_jcc(cb,0x78);
+                emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+                emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+                emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+                emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+                emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+                emit_store_rax_rbp(cb,SCRATCH_COLL_CAP);
+                emit_collection_slot_address(x,kind,SCRATCH_COLL_CAP);
+                emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC3);
+                emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE2);
+                emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x03);
+                emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+                emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+                emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+                emit_u8(cb,0xE9);size_t back=cb->len;emit_i32(cb,(int32_t)(loop-(back+4)));
+                patch_jump(cb,done_shift);
+                emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+            }
+        }else if(kind==COLLECTION_QUEUE||kind==COLLECTION_CIRCULAR_QUEUE||
+                 kind==COLLECTION_VRING||kind==COLLECTION_RING){
+            emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        }else if(kind==COLLECTION_CIRCULAR_LINKED_LIST){
+            emit_collection_field_load(x,0);emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        }
+
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x02);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+        emit_collection_field_store(x,0);
+        emit_collection_set_bool(cb,1);
+        if(bounded_done!=SIZE_MAX)patch_jump(cb,bounded_done);
+        return;
+    }
+
+    if(tok_eq(e->name,"pop")||tok_eq(e->name,"dequeue")){
+        emit_collection_field_load(x,0);
+        emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+        size_t empty=emit_jcc(cb,0x84);
+        if(tok_eq(e->name,"pop")){
+            emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        }else{
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,0);
+        }
+        emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+        emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC8);
+        emit_collection_field_store(x,0);
+        if(tok_eq(e->name,"dequeue")){
+            emit_collection_field_load(x,16);emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+            emit_store_rax_rbp(cb,SCRATCH_COLL_INDEX);
+            emit_collection_field_load(x,8);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);
+            emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);
+            emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+            size_t no_wrap=emit_jcc(cb,0x82);
+            emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+            patch_jump(cb,no_wrap);
+            emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_collection_field_store(x,16);
+        }
+        emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+        size_t done=emit_jmp(cb);patch_jump(cb,empty);
+        emit_u8(cb,0x31);emit_u8(cb,0xC0);patch_jump(cb,done);return;
+    }
+
+    if(tok_eq(e->name,"contains")){
+        if(argc!=1){fprintf(stderr,"line %zu: contains expects one value\n",e->name.line);exit(1);}
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);emit_u32(cb,0);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_COLL_INDEX);emit_u8(cb,0x50);
+        emit_collection_field_load(x,0);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t end=emit_jcc(cb,0x8D);
+        emit_collection_slot_address(x,kind,SCRATCH_COLL_INDEX);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x8D);emit_i32(cb,-SCRATCH_COLL_VALUE);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t match=emit_jcc(cb,0x84);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_COLL_INDEX);
+        size_t back=cb->len;emit_u8(cb,0xE9);emit_i32(cb,(int32_t)(loop-(back+4)));
+        patch_jump(cb,end);emit_u8(cb,0x31);emit_u8(cb,0xC0);
+        size_t done_false=emit_jmp(cb);patch_jump(cb,match);
+        emit_collection_set_bool(cb,1);patch_jump(cb,done_false);return;
+    }
+
+    fprintf(stderr,"line %zu: unsupported collection method '%.*s'\n",
+            e->name.line,(int)e->name.len,e->name.start);
+    exit(1);
+}
+
 static void emit_method_call(EmitCtx*x,Expr*e) {
+    CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,e->lhs));
+    if(collection_kind_now!=COLLECTION_NONE){
+        emit_collection_method_call(x,e,collection_kind_now);return;
+    }
     if(e->lhs&&e->lhs->kind==EXPR_VAR){
         Class*static_owner=class_find(x->program,e->lhs->name);
         if(static_owner){
@@ -853,6 +1595,11 @@ static void emit_method_call(EmitCtx*x,Expr*e) {
 }
 
 static void emit_index_address(EmitCtx*x,Expr*e) {
+    CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,e->lhs));
+    if(collection_kind_now!=COLLECTION_NONE){
+        emit_collection_index_address(x,e->lhs,e->rhs,collection_kind_now);
+        return;
+    }
     Class*c=expr_class(x,e->lhs);
     if(!c){fprintf(stderr,"line %zu: indexing requires a class array\n",e->name.line);exit(1);}
     emit_expr(x,e->rhs);emit_u8(x->cb,0x50);
@@ -915,11 +1662,21 @@ static void emit_expr(EmitCtx*x,Expr*e) {
             break;
         }
         case EXPR_INDEX:
-            emit_index_address(x,e);break;
+            {
+                CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,e->lhs));
+                if(collection_kind_now!=COLLECTION_NONE){
+                    emit_collection_index_address(x,e->lhs,e->rhs,collection_kind_now);
+                    emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x00);
+                }else{
+                    emit_index_address(x,e);
+                }
+            }break;
         case EXPR_NEW_OBJECT:
             emit_new_object(x,e);break;
         case EXPR_NEW_ARRAY:
             fprintf(stderr,"line %zu: object arrays can only be initialized in a variable declaration\n",e->name.line);exit(1);
+        case EXPR_NEW_COLLECTION:
+            emit_collection_new(x,e);break;
         case EXPR_UNARY:
             emit_numeric_expr(x,e->lhs);
             if(e->op==TOK_MINUS){emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD8);}
@@ -1276,6 +2033,14 @@ static void emit_store_target(EmitCtx*x,Expr*target) {
         emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x88);emit_i32(cb,(int32_t)f->offset);return;
     }
     if(target->kind==EXPR_INDEX){
+        CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,target->lhs));
+        if(collection_kind_now!=COLLECTION_NONE){
+            emit_store_rax_rbp(cb,SCRATCH_COLL_VALUE);
+            emit_collection_index_address(x,target->lhs,target->rhs,collection_kind_now);
+            emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC3);
+            emit_load_rax_rbp(cb,SCRATCH_COLL_VALUE);
+            emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x03);return;
+        }
         emit_u8(cb,0x50);emit_index_address(x,target);emit_u8(cb,0x59);
         emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x08);return;
     }
@@ -1339,6 +2104,22 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                    (s->expr->kind==EXPR_NEW_OBJECT||s->expr->kind==EXPR_NEW_ARRAY))type=s->expr->name;
                 if(!type.start&&s->expr)type=expr_type(x,s->expr);
                 VSym*v=sym_add_typed(x->st,s->name,type,x->program);
+                if(s->expr&&s->expr->kind==EXPR_NEW_COLLECTION){
+                    CollectionKind collection_kind_now=collection_kind(s->expr->name);
+                    if(collection_kind_now==COLLECTION_LIST||
+                       collection_kind_now==COLLECTION_TUPLE||
+                       collection_kind_now==COLLECTION_LINKED_LIST||
+                       collection_kind_now==COLLECTION_CIRCULAR_LINKED_LIST||
+                       collection_kind_now==COLLECTION_STACK||
+                       collection_kind_now==COLLECTION_QUEUE||
+                       collection_kind_now==COLLECTION_CIRCULAR_QUEUE||
+                       collection_kind_now==COLLECTION_VRING||
+                       collection_kind_now==COLLECTION_RING){
+                        if(s->expr->args)v->element_type=expr_type(x,s->expr->args->expr);
+                    }
+                    emit_collection_new(x,s->expr);
+                    emit_store_rax_rbp(c,v->off);
+                }else
                 if(s->expr&&s->expr->kind==EXPR_NEW_ARRAY){
                     sym_add_len_slot(x->st,v);v->is_owned=true;emit_array_init(x,s->expr,v);
                 }else{

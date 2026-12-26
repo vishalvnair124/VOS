@@ -1,0 +1,6 @@
+int main() {
+    var list nums = new list();
+    nums.append(10);
+    print("ok\n");
+    return 42;
+}

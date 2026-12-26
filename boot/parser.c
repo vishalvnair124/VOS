@@ -65,6 +65,10 @@ static Expr *parse_primary(Arena*a,Lexer*l) {
     }
     if(t.kind==TOK_NEW){
         lex_next(l);Token type=expect(l,TOK_IDENT,"class name");
+        if(collection_kind(type)!=COLLECTION_NONE){
+            Expr*e=new_expr(a,EXPR_NEW_COLLECTION);e->name=type;
+            parse_call_args(a,l,e);return e;
+        }
         if(l->cur.kind==TOK_LBRACK){
             lex_next(l);Expr*e=new_expr(a,EXPR_NEW_ARRAY);e->name=type;e->lhs=parse_expr(a,l);
             expect(l,TOK_RBRACK,"']'");expect(l,TOK_LPAREN,"'('");expect(l,TOK_RPAREN,"')'");return e;

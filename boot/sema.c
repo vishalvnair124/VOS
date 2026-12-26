@@ -7,6 +7,21 @@ bool same_token(Token a,Token b) {
     return a.start&&b.start&&a.len==b.len&&memcmp(a.start,b.start,a.len)==0;
 }
 
+CollectionKind collection_kind(Token name) {
+    if(tok_eq(name,"list"))return COLLECTION_LIST;
+    if(tok_eq(name,"tuple"))return COLLECTION_TUPLE;
+    if(tok_eq(name,"map"))return COLLECTION_MAP;
+    if(tok_eq(name,"set"))return COLLECTION_SET;
+    if(tok_eq(name,"stack"))return COLLECTION_STACK;
+    if(tok_eq(name,"queue"))return COLLECTION_QUEUE;
+    if(tok_eq(name,"circular_queue")||tok_eq(name,"cqueue"))return COLLECTION_CIRCULAR_QUEUE;
+    if(tok_eq(name,"vring"))return COLLECTION_VRING;
+    if(tok_eq(name,"ring"))return COLLECTION_RING;
+    if(tok_eq(name,"linked_list"))return COLLECTION_LINKED_LIST;
+    if(tok_eq(name,"circular_linked_list"))return COLLECTION_CIRCULAR_LINKED_LIST;
+    return COLLECTION_NONE;
+}
+
 static Class *class_find_decl(Program*p,Token name) {
     for(Class*c=p->classes;c;c=c->next)if(same_token(c->name,name))return c;
     return NULL;

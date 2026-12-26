@@ -1,0 +1,10 @@
+int main() {
+    var list nums = new list();
+    nums.append(10);
+    if (nums[0] != 10) { return 1; }
+    print("before set\n");
+    nums.set(0, 12);
+    if (nums[0] != 12) { return 2; }
+    print("list index pass\n");
+    return 42;
+}

@@ -39,10 +39,9 @@ The specification and examples are therefore divided into two categories: **impl
 
 ### 1. Implemented and Planned Type System
 - **Implemented bootstrap types:** `int`, `double`, `bool`, `string`, `void`, `u8`, `u16`, `u32`, `u64`, `usize`.
-- **Implemented collections:** fixed/native arrays and class-object arrays. Object arrays support `new Counter[n]()` and `resize(n)`.
+- **Implemented collections:** fixed/native arrays and class-object arrays. Object arrays support `new Counter[n]()` and `resize(n)`. Bootstrap dynamic collections also support `list`, `tuple`, `map`, `set`, `stack`, `queue`, `circular_queue`, `vring`/`ring`, `linked_list`, and `circular_linked_list` handles created with `new <collection>(...)`.
 - **Planned target types:** `u1`–`u64`, `i8`–`i64`, `f16`/`f32`/`f64`, `char`, `str`, `be16`/`be32`/`be64`, and `any`.
 - **Planned low-level features:** raw pointers (`*T`, `*mmio T`, `*@dma T`), `@packed`/`@soa` structs, SIMD vectors, bitfields, cache alignment, DMA/GPU memory regions, and security annotations.
-- **Planned collections:** dynamic lists, tuples, maps, sets, stacks, queues, ring buffers, linked lists, and other standard containers.
 
 ### 2. One Language: From Bare Metal to Reactive UI Frameworks
 

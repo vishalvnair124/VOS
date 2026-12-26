@@ -1,0 +1,41 @@
+int main() {
+    var list nums = new list();
+    nums.append(10);
+    nums.append(20);
+    if (nums.size() != 2 || nums[0] != 10 || nums[1] != 20) {
+        return 1;
+    }
+    nums.set(1, 12);
+    if (nums[1] != 12 || nums.remove(0) != 10 || nums.size() != 1) {
+        return 2;
+    }
+    if (!nums.contains(12)) {
+        return 3;
+    }
+
+    var tuple pair = new tuple(7, 11);
+    if (pair[0] != 7 || pair[1] != 11) {
+        return 4;
+    }
+    pair.set(1, 13);
+    if (pair[1] != 13) {
+        return 5;
+    }
+
+    var stack work = new stack();
+    work.push(9);
+    work.push(14);
+    if (work.peek() != 14 || work.pop() != 14 || work.size() != 1) {
+        return 6;
+    }
+
+    var queue tasks = new queue();
+    tasks.enqueue(21);
+    tasks.enqueue(22);
+    if (tasks.peek() != 21 || tasks.dequeue() != 21 || tasks.dequeue() != 22) {
+        return 7;
+    }
+
+    print("dynamic collections pass\n");
+    return 42;
+}
