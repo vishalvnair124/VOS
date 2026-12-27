@@ -26,9 +26,9 @@ VOS Language is designed so you only need **one language** for the entire comput
 
 The project is now in the **stage-1 bootstrap implementation**. The exact aim remains a full-spectrum VOS Language, but the features below describe what is working today rather than future target syntax:
 
-- **Implemented in `vosc_boot`:** variables and explicit/inferred types, multi-function programs, parameters and trailing defaults, overload resolution, integer/double/bool/string types, arithmetic and power, absolute value, bitwise and compound operators, comparisons and logical operators, primitive casts, hosted `print()` and `input()`, string interpolation, `if`/`else`, `switch`, `while`, `do-while`, C-style and range `for`, `break`, `continue`, and raw x86_64 ELF64 output.
+- **Implemented in `vosc_boot`:** variables and explicit/inferred types, integer-valued enums, multi-function programs, parameters and trailing defaults, overload resolution, integer/double/bool/string types, arithmetic and power, absolute value, bitwise and compound operators, comparisons and logical operators, primitive casts, hosted `print()` and `input()`, string interpolation, `if`/`else`, `switch`, `while`, `do-while`, C-style and range `for`, `break`, `continue`, and raw x86_64 ELF64 output.
 - **Implemented OOP subset:** classes, instance/static fields, constructors, destructors, instance/static methods, single class inheritance with hierarchical and multilevel chains, hybrid class/interface inheritance, multiple abstract interfaces through `implements`, interface inheritance, `override`, `super`, public/private/protected access, nested struct fields, ambiguous-overload rejection, object arrays, and array resize/destructor behavior. Multiple class inheritance and interface default methods are not supported.
-- **Bootstrap collection subset:** fixed/native arrays and class-object arrays are supported. Dynamic lists, tuples, maps, sets, stacks, queues, `vring`, and linked lists are not yet implemented.
+- **Bootstrap collection subset:** fixed/native arrays and class-object arrays are supported, along with dynamic `list`, `tuple`, `map`, `set`, `stack`, `queue`, `circular_queue`, `vring`/`ring`, `linked_list`, and `circular_linked_list` handles.
 - **Future language targets:** raw pointers and hardware region pointers, `@packed` structs, module imports and foreign-language interop, exception handling, freestanding VishalOS execution, ARM64/RISC-V/WASM emitters, reactive UI primitives, and first-party frameworks are planned and not currently implemented by `vosc_boot`.
 
 The specification and examples are therefore divided into two categories: **implemented bootstrap syntax** and **planned language syntax**. Planned syntax must not be assumed to compile until it is marked implemented.
@@ -38,7 +38,7 @@ The specification and examples are therefore divided into two categories: **impl
 ## Language Features
 
 ### 1. Implemented and Planned Type System
-- **Implemented bootstrap types:** `int`, `double`, `bool`, `string`, `void`, `u8`, `u16`, `u32`, `u64`, `usize`.
+- **Implemented bootstrap types:** `int`, `double`, `bool`, `string`, `void`, `u8`, `u16`, `u32`, `u64`, `usize`; enums are integer-valued constants referenced as `Enum.Member`.
 - **Implemented collections:** fixed/native arrays and class-object arrays. Object arrays support `new Counter[n]()` and `resize(n)`. Bootstrap dynamic collections also support `list`, `tuple`, `map`, `set`, `stack`, `queue`, `circular_queue`, `vring`/`ring`, `linked_list`, and `circular_linked_list` handles created with `new <collection>(...)`.
 - **Planned target types:** `u1`–`u64`, `i8`–`i64`, `f16`/`f32`/`f64`, `char`, `str`, `be16`/`be32`/`be64`, and `any`.
 - **Planned low-level features:** raw pointers (`*T`, `*mmio T`, `*@dma T`), `@packed`/`@soa` structs, SIMD vectors, bitfields, cache alignment, DMA/GPU memory regions, and security annotations.

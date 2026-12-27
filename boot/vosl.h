@@ -18,7 +18,7 @@ typedef enum {
     TOK_RETURN, TOK_PRINT, TOK_INPUT, TOK_STATIC,
     TOK_IF, TOK_ELSE, TOK_SWITCH, TOK_CASE, TOK_DEFAULT, TOK_WHILE, TOK_DO, TOK_FOR,
     TOK_IN, TOK_BREAK, TOK_CONTINUE,
-    TOK_CLASS, TOK_INTERFACE, TOK_IMPLEMENTS, TOK_STRUCT, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
+    TOK_CLASS, TOK_INTERFACE, TOK_IMPLEMENTS, TOK_STRUCT, TOK_ENUM, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
     TOK_TRY, TOK_CATCH, TOK_FINALLY, TOK_THROW, TOK_THROWS,
     TOK_IMPORT, TOK_FROM, TOK_AS, TOK_EXTENDS, TOK_SUPER, TOK_NEW, TOK_FFI,
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACK, TOK_RBRACK,
@@ -138,7 +138,19 @@ struct Class {
     struct Class *next;
 };
 
-typedef struct { Function *functions; Class *classes; Struct *structs; } Program;
+typedef struct EnumValue {
+    Token name;
+    uint64_t value;
+    struct EnumValue *next;
+} EnumValue;
+
+typedef struct EnumDecl {
+    Token name;
+    EnumValue *values, *values_tail;
+    struct EnumDecl *next;
+} EnumDecl;
+
+typedef struct { Function *functions; Class *classes; Struct *structs; EnumDecl *enums; } Program;
 Program parse_program(Arena *arena, Lexer *lexer);
 Expr *parse_expr(Arena *arena, Lexer *lexer);
 void resolve_program(Program *program);

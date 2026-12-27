@@ -354,6 +354,38 @@ static void append_function(Program*p,Function*f) {
     Function*tail=p->functions;while(tail->next)tail=tail->next;tail->next=f;
 }
 
+static EnumDecl *parse_enum_decl(Arena*a,Lexer*l) {
+    expect(l,TOK_ENUM,"'enum'");
+    EnumDecl*e=(EnumDecl*)arena_alloc(a,sizeof(EnumDecl));memset(e,0,sizeof(*e));
+    e->name=expect(l,TOK_IDENT,"enum name");
+    expect(l,TOK_LBRACE,"'{'");
+    uint64_t next_value=0;
+    while(l->cur.kind!=TOK_RBRACE&&l->cur.kind!=TOK_EOF){
+        Token name=expect(l,TOK_IDENT,"enum member name");
+        for(EnumValue*v=e->values;v;v=v->next)
+            if(same_token(v->name,name)){
+                fprintf(stderr,"line %zu: duplicate enum member '%.*s'\n",name.line,(int)name.len,name.start);exit(1);
+            }
+        uint64_t value=next_value;
+        if(l->cur.kind==TOK_EQ){
+            lex_next(l);
+            bool negative=false;
+            if(l->cur.kind==TOK_MINUS){negative=true;lex_next(l);}
+            Token literal=expect(l,TOK_INT,"integer enum value");
+            value=negative?UINT64_C(0)-literal.val:literal.val;
+        }
+        EnumValue*v=(EnumValue*)arena_alloc(a,sizeof(EnumValue));memset(v,0,sizeof(*v));
+        v->name=name;v->value=value;
+        if(!e->values)e->values=v;else e->values_tail->next=v;e->values_tail=v;
+        next_value=value+1;
+        if(l->cur.kind!=TOK_COMMA)break;
+        lex_next(l);
+    }
+    expect(l,TOK_RBRACE,"'}'");
+    if(!e->values){fprintf(stderr,"line %zu: enum must declare at least one member\n",e->name.line);exit(1);}
+    return e;
+}
+
 static Access parse_access(Lexer*l) {
     if(l->cur.kind==TOK_PUBLIC){lex_next(l);return ACCESS_PUBLIC;}
     if(l->cur.kind==TOK_PROTECTED){lex_next(l);return ACCESS_PROTECTED;}
@@ -498,6 +530,15 @@ Program parse_program(Arena*a,Lexer*l) {
     Program p={0};
     next_static_slot=0;
     while(l->cur.kind!=TOK_EOF){
+        if(l->cur.kind==TOK_ENUM){
+            EnumDecl*e=parse_enum_decl(a,l);
+            for(EnumDecl*existing=p.enums;existing;existing=existing->next)
+                if(same_token(existing->name,e->name)){
+                    fprintf(stderr,"line %zu: duplicate enum '%.*s'\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
+                }
+            if(!p.enums)p.enums=e;else{EnumDecl*tail=p.enums;while(tail->next)tail=tail->next;tail->next=e;}
+            continue;
+        }
         if(l->cur.kind==TOK_CLASS||l->cur.kind==TOK_INTERFACE){
             Class*c=parse_type_decl(a,l,&p);
             if(!p.classes)p.classes=c;else{Class*tail=p.classes;while(tail->next)tail=tail->next;tail->next=c;}

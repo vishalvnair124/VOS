@@ -24,6 +24,14 @@ static Class *class_find(Program*p,Token name) {
         if(c->name.len==name.len&&memcmp(c->name.start,name.start,name.len)==0)return c;
     return NULL;
 }
+static EnumDecl *enum_find(Program*p,Token name) {
+    for(EnumDecl*e=p->enums;e;e=e->next)if(same_token(e->name,name))return e;
+    return NULL;
+}
+static EnumValue *enum_value_find(EnumDecl*e,Token name) {
+    for(EnumValue*v=e?e->values:NULL;v;v=v->next)if(same_token(v->name,name))return v;
+    return NULL;
+}
 static VSym *sym_find(SymTable*s,Token name) {
     for(size_t i=0;i<s->count;i++)if(s->items[i].len==name.len&&memcmp(s->items[i].name,name.start,name.len)==0)return &s->items[i];
     return NULL;
@@ -251,6 +259,10 @@ static Token expr_type(EmitCtx*x,Expr*e) {
             return expr_type(x,e->lhs);
         }
         case EXPR_MEMBER:{
+            if(e->lhs&&e->lhs->kind==EXPR_VAR){
+                EnumValue*v=enum_value_find(enum_find(x->program,e->lhs->name),e->name);
+                if(v)return builtin_type(TOK_INT_TYPE);
+            }
             Field*f=field_find_for_expr(x,e->lhs,e->name);
             return f?f->type:(Token){0};
         }
@@ -1644,6 +1656,18 @@ static void emit_expr(EmitCtx*x,Expr*e) {
             emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x85);emit_i32(c,-s->off);break;
         }
         case EXPR_MEMBER:{
+            if(e->lhs&&e->lhs->kind==EXPR_VAR){
+                EnumDecl*enum_decl=enum_find(x->program,e->lhs->name);
+                if(enum_decl){
+                    EnumValue*v=enum_value_find(enum_decl,e->name);
+                    if(!v){
+                        fprintf(stderr,"line %zu: enum '%.*s' has no member '%.*s'\n",
+                                e->name.line,(int)enum_decl->name.len,enum_decl->name.start,
+                                (int)e->name.len,e->name.start);exit(1);
+                    }
+                    emit_u8(c,0x48);emit_u8(c,0xB8);emit_u64(c,v->value);break;
+                }
+            }
             Field*f=field_find_for_expr(x,e->lhs,e->name);
             if(!f){fprintf(stderr,"line %zu: unknown field\n",e->name.line);exit(1);}
             check_field_access(x,f,e->name);

@@ -1,0 +1,22 @@
+enum Direction {
+    North,
+    East = 4,
+    South,
+    West = -1
+}
+
+int main() {
+    var Direction facing = Direction.South;
+    if (facing != 5 || Direction.North != 0 || Direction.East != 4 || Direction.West != -1) {
+        return 1;
+    }
+
+    switch (facing) {
+        case Direction.South:
+            print("enum pass\n");
+            break;
+        default:
+            return 2;
+    }
+    return 42;
+}

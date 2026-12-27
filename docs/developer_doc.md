@@ -43,7 +43,7 @@ accepted or consumed by the lexer/parser, but its full language behavior is not 
 | Implemented | `var`, `const`, `static`, `void`, `int`, `double`, `string`, `bool`, `u8`, `u16`, `u32`, `u64`, `usize` |
 | Implemented | `return`, `print`, `input` |
 | Implemented | `if`, `else`, `switch`, `case`, `default`, `while`, `do`, `for`, `in`, `break`, `continue` |
-| Implemented | `class`, `interface`, `implements`, `struct`, `public`, `private`, `protected`, `override`, `this`, `extends`, `super`, `new` |
+| Implemented | `class`, `interface`, `implements`, `struct`, `enum`, `public`, `private`, `protected`, `override`, `this`, `extends`, `super`, `new` |
 | Implemented | `true`, `false`, `null`, `xor` |
 | Recognized/stub only | `try`, `catch`, `finally`, `throw`, `throws`, `import`, `from`, `as` |
 

@@ -6,9 +6,9 @@
 
 ## 1. Current Implementation Status (`vosc_boot`)
 
-* **Implemented:** variables and functions; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; and Linux x86_64 ELF64 output.
+* **Implemented:** variables and functions; integer-valued enums; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; dynamic collection handles; and Linux x86_64 ELF64 output.
 
-* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; dynamic collection types; packed structs; module imports and foreign-language interop; and exception handling.
+* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; collection literal/generic syntax; packed structs; module imports and foreign-language interop; and exception handling.
 
 ## 2. Lexical Rules
 
@@ -273,6 +273,25 @@ var circular_queue cq = new circular_queue(64);
 var vring ring = new vring(64);
 var linked_list links = new linked_list();
 var circular_linked_list circle = new circular_linked_list();
+```
+
+### 7.3 Enums
+
+Enums are named sets of integer constants. Values auto-increment from zero; explicit integer
+values reset the next value. Reference members as `EnumName.MemberName`.
+
+```vos
+enum Direction {
+    North,
+    East = 4,
+    South,
+    West = -1
+}
+
+int main() {
+    var Direction facing = Direction.South;
+    return facing;
+}
 ```
 
 ### 7.1 Arrays, Lists, Tuples, Maps & Sets
@@ -622,7 +641,9 @@ class KernelPanicException extends Exception {
 ## 12. Formal Grammar Summary (EBNF)
 
 ```ebnf
-program        ::= import_stmt* (function_decl | class_decl | interface_decl | struct_decl | ffi_decl)* EOF ;
+program        ::= import_stmt* (function_decl | class_decl | interface_decl | struct_decl | enum_decl | ffi_decl)* EOF ;
+enum_decl      ::= "enum" IDENT "{" enum_member ("," enum_member)* ","? "}" ;
+enum_member    ::= IDENT ("=" "-"? INT_LIT)? ;
 
 import_stmt    ::= "import" IDENT? (STRING_LIT | module_path) ("as" IDENT)? ";"
                  | "from" IDENT? (STRING_LIT | module_path) "import" IDENT ("," IDENT)* ";" ;

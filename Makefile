@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra
-TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_switch_vosl operators_control_vosl classes_arrays_vosl inheritance_overloads_vosl inheritance_hierarchical_multilevel_vosl inheritance_interfaces_vosl input_vosl input_statement_vosl input_auto_vosl dynamic_input_arithmetic_vosl interpolation_conversion_vosl static_feature_vosl dynamic_collections_vosl
+TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_switch_vosl operators_control_vosl classes_arrays_vosl inheritance_overloads_vosl inheritance_hierarchical_multilevel_vosl inheritance_interfaces_vosl input_vosl input_statement_vosl input_auto_vosl dynamic_input_arithmetic_vosl interpolation_conversion_vosl static_feature_vosl dynamic_collections_vosl enums_vosl
 
 .PHONY: boot test clean
 
@@ -63,6 +63,7 @@ test: boot
 	test "$$output" = "$$(printf 'a: 42, active: true, empty: false\nsum expression: 43\nexplicit string conversion: 42\nstring value: ready\n')"; \
 	run_test tests/static_feature.vosl static_feature_vosl 42 'static class feature pass\n'; \
 	run_test tests/dynamic_collections.vosl dynamic_collections_vosl 42 'dynamic collections pass\n'; \
+	run_test tests/enums.vosl enums_vosl 42 'enum pass'; \
 	run_reject tests/private_access_rejected.vosl "field 'hidden' is not accessible"; \
 	run_reject tests/private_method_rejected.vosl "method 'hidden' is not accessible"; \
 	run_reject tests/protected_method_rejected.vosl "method 'hidden' is not accessible"; \
@@ -70,7 +71,8 @@ test: boot
 	run_reject tests/nested_struct_access_rejected.vosl "field 'hidden' is not accessible"; \
 	run_reject tests/ambiguous_overload_rejected.vosl "ambiguous overload"; \
 	run_reject tests/static_object_rejected.vosl "static field 'value' must be accessed through its class"; \
-	run_reject tests/interface_missing_method_rejected.vosl "must provide public method"
+	run_reject tests/interface_missing_method_rejected.vosl "must provide public method"; \
+	run_reject tests/enum_unknown_member_rejected.vosl "has no member"
 
 clean:
 	rm -f boot/vosc_boot $(TEST_BINS)
