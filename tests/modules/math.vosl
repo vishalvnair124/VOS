@@ -1,0 +1,9 @@
+import "scale.vosl" as scale;
+
+int add(var int left, var int right) {
+    return left + right;
+}
+
+int scale(var int value) {
+    return scale.triple(value);
+}

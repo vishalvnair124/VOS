@@ -84,12 +84,15 @@ typedef struct Stmt {
 typedef struct Param { Token name, type; bool has_default; Expr *def; struct Param *next; } Param;
 typedef struct Class Class;
 typedef struct Struct Struct;
+typedef struct Module Module;
+typedef struct ModuleImport ModuleImport;
 typedef enum { ACCESS_PRIVATE, ACCESS_PROTECTED, ACCESS_PUBLIC } Access;
 
 typedef struct Function {
     Token name, ret_type;
     Param *params;
     Stmt *body;
+    Module *module;
     Class *owner;
     Access access;
     bool is_constructor, is_destructor, is_override, is_static, is_abstract;
@@ -150,8 +153,29 @@ typedef struct EnumDecl {
     struct EnumDecl *next;
 } EnumDecl;
 
-typedef struct { Function *functions; Class *classes; Struct *structs; EnumDecl *enums; } Program;
-Program parse_program(Arena *arena, Lexer *lexer);
+struct ModuleImport {
+    Token alias, imported_name, local_name;
+    Module *target;
+    bool is_symbol;
+    ModuleImport *next;
+};
+
+struct Module {
+    char *path;
+    Token name;
+    ModuleImport *imports, *imports_tail;
+    unsigned state;
+    Module *next;
+};
+
+typedef struct {
+    Function *functions;
+    Class *classes;
+    Struct *structs;
+    EnumDecl *enums;
+    Module *modules, *modules_tail, *root_module;
+} Program;
+Program parse_program(Arena *arena, const char *path);
 Expr *parse_expr(Arena *arena, Lexer *lexer);
 void resolve_program(Program *program);
 bool same_token(Token a, Token b);

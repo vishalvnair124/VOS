@@ -1,0 +1,6 @@
+import "modules/math.vosl" as math;
+from modules.math import add as plus;
+
+int main() {
+    return plus(math.scale(12), math.scale(2));
+}

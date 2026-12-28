@@ -1,0 +1,3 @@
+int triple(var int value) {
+    return value * 3;
+}

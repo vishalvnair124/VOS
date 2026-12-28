@@ -1,4 +1,6 @@
+#define _XOPEN_SOURCE 700
 #include "vosl.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -281,7 +283,7 @@ static Stmt *parse_stmt(Arena*a,Lexer*l) {
     if(t.kind==TOK_BREAK){lex_next(l);Stmt*s=stmt_new(a,STMT_BREAK);expect(l,TOK_SEMI,"';'");return s;}
     if(t.kind==TOK_CONTINUE){lex_next(l);Stmt*s=stmt_new(a,STMT_CONTINUE);expect(l,TOK_SEMI,"';'");return s;}
     if(t.kind==TOK_TRY||t.kind==TOK_THROW||t.kind==TOK_IMPORT||t.kind==TOK_CLASS||t.kind==TOK_STRUCT){
-        if(t.kind==TOK_IMPORT){lex_next(l);Stmt*s=stmt_new(a,STMT_IMPORT);while(l->cur.kind!=TOK_SEMI&&l->cur.kind!=TOK_EOF)lex_next(l);expect(l,TOK_SEMI,"';'");return s;}
+        if(t.kind==TOK_IMPORT){fprintf(stderr,"line %zu: imports must be declared at module scope\n",t.line);exit(1);}
         if(t.kind==TOK_THROW){lex_next(l);Stmt*s=stmt_new(a,STMT_THROW);s->expr=parse_expr(a,l);expect(l,TOK_SEMI,"';'");return s;}
         fprintf(stderr,"line %zu: warning: advanced construct parsed as unsupported stub\n",t.line);
         skip_advanced(a,l);return stmt_new(a,STMT_STUB);
@@ -352,6 +354,131 @@ static Token parse_decl_name_type(Lexer*l,Token*type,const char*what) {
 static void append_function(Program*p,Function*f) {
     if(!p->functions){p->functions=f;return;}
     Function*tail=p->functions;while(tail->next)tail=tail->next;tail->next=f;
+}
+
+static Module *current_module;
+static void parse_module_source(Arena*,Program*,Module*,const char*);
+
+static char *canonical_path(Arena*a,const char*path,size_t line) {
+    char *resolved=realpath(path,NULL);
+    if(!resolved){
+        fprintf(stderr,"line %zu: cannot resolve module path '%s': %s\n",line,path,strerror(errno));
+        exit(1);
+    }
+    size_t len=strlen(resolved)+1;
+    char *copy=(char*)arena_alloc(a,len);memcpy(copy,resolved,len);free(resolved);
+    return copy;
+}
+
+static char *module_spec_path(Arena*a,Lexer*l) {
+    if(l->cur.kind==TOK_STR){
+        Token path=l->cur;lex_next(l);
+        char *copy=(char*)arena_alloc(a,path.len+1);
+        memcpy(copy,path.start,path.len);copy[path.len]='\0';return copy;
+    }
+    Token first=expect(l,TOK_IDENT,"module name");
+    size_t cap=4096,len=0;
+    char *path=(char*)arena_alloc(a,cap);
+    for(;;){
+        if(len+first.len+2>cap){fprintf(stderr,"error: module path is too long\n");exit(1);}
+        memcpy(path+len,first.start,first.len);len+=first.len;
+        if(l->cur.kind!=TOK_DOT)break;
+        lex_next(l);
+        path[len++]='/';
+        first=expect(l,TOK_IDENT,"module name after '.'");
+    }
+    path[len]='\0';return path;
+}
+
+static char *resolve_import_path(Arena*a,Module*from,const char*spec,size_t line) {
+    char *mapped=(char*)arena_alloc(a,strlen(spec)+6);
+    strcpy(mapped,spec);
+    size_t len=strlen(mapped);
+    if(len<5||strcmp(mapped+len-5,".vosl")!=0)strcat(mapped,".vosl");
+    char candidate[4096];
+    if(mapped[0]=='/'){
+        if(strlen(mapped)>=sizeof(candidate)){fprintf(stderr,"line %zu: module path is too long\n",line);exit(1);}
+        strcpy(candidate,mapped);
+    }else{
+        const char *slash=strrchr(from->path,'/');
+        size_t dirlen=slash?(size_t)(slash-from->path):0;
+        if(dirlen+1+strlen(mapped)+1>sizeof(candidate)){
+            fprintf(stderr,"line %zu: module path is too long\n",line);exit(1);
+        }
+        if(dirlen)memcpy(candidate,from->path,dirlen);
+        candidate[dirlen]='/';strcpy(candidate+dirlen+1,mapped);
+    }
+    return canonical_path(a,candidate,line);
+}
+
+static Module *module_find(Program*p,const char*path) {
+    for(Module*m=p->modules;m;m=m->next)if(strcmp(m->path,path)==0)return m;
+    return NULL;
+}
+
+static Token module_name_token(Arena*a,const char*path) {
+    const char *base=strrchr(path,'/');
+    base=base?base+1:path;
+    size_t len=strlen(base);
+    if(len>=5&&strcmp(base+len-5,".vosl")==0)len-=5;
+    char *name=(char*)arena_alloc(a,len+1);memcpy(name,base,len);name[len]='\0';
+    return (Token){.kind=TOK_IDENT,.start=name,.len=len,.line=1};
+}
+
+static Module *module_get(Arena*a,Program*p,char*path) {
+    Module*m=module_find(p,path);if(m)return m;
+    m=(Module*)arena_alloc(a,sizeof(Module));memset(m,0,sizeof(*m));
+    m->path=path;m->name=module_name_token(a,path);
+    if(!p->modules)p->modules=m;else p->modules_tail->next=m;
+    p->modules_tail=m;return m;
+}
+
+static void append_module_import(Arena*a,Module*from,Module*target,
+                                Token alias,Token imported,Token local,bool is_symbol) {
+    for(ModuleImport*i=from->imports;i;i=i->next){
+        Token existing=i->is_symbol?i->local_name:i->alias;
+        Token added=is_symbol?local:alias;
+        if(same_token(existing,added)){
+            fprintf(stderr,"line %zu: duplicate import name '%.*s'\n",
+                    added.line,(int)added.len,added.start);exit(1);
+        }
+    }
+    ModuleImport*i=(ModuleImport*)arena_alloc(a,sizeof(ModuleImport));memset(i,0,sizeof(*i));
+    i->alias=alias;i->imported_name=imported;i->local_name=local;
+    i->target=target;i->is_symbol=is_symbol;
+    if(!from->imports)from->imports=i;else from->imports_tail->next=i;
+    from->imports_tail=i;
+}
+
+static void parse_import(Arena*a,Program*p,Module*from,Lexer*l) {
+    bool selective=l->cur.kind==TOK_FROM;
+    size_t line=l->cur.line;lex_next(l);
+    char *spec=module_spec_path(a,l);
+    char *path=resolve_import_path(a,from,spec,line);
+    Module*target=module_get(a,p,path);
+    if(!selective){
+        Token alias=target->name;
+        if(l->cur.kind==TOK_AS){lex_next(l);alias=expect(l,TOK_IDENT,"module alias");}
+        append_module_import(a,from,target,alias,(Token){0},(Token){0},false);
+        expect(l,TOK_SEMI,"';'");
+    }else{
+        expect(l,TOK_IMPORT,"'import'");
+        for(;;){
+            Token imported=expect(l,TOK_IDENT,"imported function name");
+            Token local=imported;
+            if(l->cur.kind==TOK_AS){lex_next(l);local=expect(l,TOK_IDENT,"import alias");}
+            append_module_import(a,from,target,(Token){0},imported,local,true);
+            if(l->cur.kind!=TOK_COMMA)break;
+            lex_next(l);
+        }
+        expect(l,TOK_SEMI,"';'");
+    }
+    if(target->state==0){
+        target->state=1;
+        char *source=read_file(a,target->path);
+        parse_module_source(a,p,target,source);
+        target->state=2;
+    }
 }
 
 static EnumDecl *parse_enum_decl(Arena*a,Lexer*l) {
@@ -513,7 +640,7 @@ static Class *parse_type_decl(Arena*a,Lexer*l,Program*p) {
         if(is_static&&(is_ctor||is_dtor)){
             fprintf(stderr,"line %zu: constructors and destructors cannot be static\n",name.line);exit(1);
         }
-        f->name=name;f->ret_type=ret;f->params=ph;f->owner=c;f->access=access;
+        f->name=name;f->ret_type=ret;f->params=ph;f->module=current_module;f->owner=c;f->access=access;
         f->is_override=is_override;f->is_static=is_static;f->is_constructor=is_ctor;f->is_destructor=is_dtor;
         if(is_interface){
             expect(l,TOK_SEMI,"';' after interface method declaration");
@@ -526,32 +653,32 @@ static Class *parse_type_decl(Arena*a,Lexer*l,Program*p) {
     expect(l,TOK_RBRACE,"'}'");return c;
 }
 
-Program parse_program(Arena*a,Lexer*l) {
-    Program p={0};
-    next_static_slot=0;
+static void parse_module_source(Arena*a,Program*p,Module*module,const char*source) {
+    Lexer lexer={.arena=a,.src=source,.pos=0,.line=1};
+    lex_next(&lexer);
+    Lexer*l=&lexer;
+    Module*previous=current_module;current_module=module;
     while(l->cur.kind!=TOK_EOF){
         if(l->cur.kind==TOK_ENUM){
             EnumDecl*e=parse_enum_decl(a,l);
-            for(EnumDecl*existing=p.enums;existing;existing=existing->next)
+            for(EnumDecl*existing=p->enums;existing;existing=existing->next)
                 if(same_token(existing->name,e->name)){
                     fprintf(stderr,"line %zu: duplicate enum '%.*s'\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
                 }
-            if(!p.enums)p.enums=e;else{EnumDecl*tail=p.enums;while(tail->next)tail=tail->next;tail->next=e;}
+            if(!p->enums)p->enums=e;else{EnumDecl*tail=p->enums;while(tail->next)tail=tail->next;tail->next=e;}
             continue;
         }
         if(l->cur.kind==TOK_CLASS||l->cur.kind==TOK_INTERFACE){
-            Class*c=parse_type_decl(a,l,&p);
-            if(!p.classes)p.classes=c;else{Class*tail=p.classes;while(tail->next)tail=tail->next;tail->next=c;}
+            Class*c=parse_type_decl(a,l,p);
+            if(!p->classes)p->classes=c;else{Class*tail=p->classes;while(tail->next)tail=tail->next;tail->next=c;}
             continue;
         }
         if(l->cur.kind==TOK_STRUCT){
-            parse_struct_decl(a,l,&p,NULL);
+            parse_struct_decl(a,l,p,NULL);
             continue;
         }
         if(l->cur.kind==TOK_IMPORT||l->cur.kind==TOK_FROM){
-            fprintf(stderr,"line %zu: warning: import parsed but native/foreign modules are unsupported\n",l->cur.line);
-            while(l->cur.kind!=TOK_SEMI&&l->cur.kind!=TOK_EOF)lex_next(l);
-            if(l->cur.kind==TOK_SEMI)lex_next(l);
+            parse_import(a,p,module,l);
             continue;
         }
         if(l->cur.kind==TOK_AT||l->cur.kind==TOK_TRY){
@@ -566,9 +693,45 @@ Program parse_program(Arena*a,Lexer*l) {
         if(l->cur.kind==TOK_THROWS){lex_next(l);while(l->cur.kind!=TOK_LBRACE&&l->cur.kind!=TOK_EOF)lex_next(l);}
         Stmt*body=parse_block(a,l);
         Function*f=(Function*)arena_alloc(a,sizeof(Function));memset(f,0,sizeof(*f));
-        f->name=name;f->ret_type=ret;f->params=phead;f->body=body;f->access=ACCESS_PUBLIC;
-        append_function(&p,f);
+        f->name=name;f->ret_type=ret;f->params=phead;f->body=body;f->module=module;f->access=ACCESS_PUBLIC;
+        append_function(p,f);
     }
+    current_module=previous;
+}
+
+static void validate_module_imports(Program*p) {
+    for(Module*module=p->modules;module;module=module->next){
+        for(ModuleImport*i=module->imports;i;i=i->next){
+            if(!i->is_symbol)continue;
+            for(Function*f=p->functions;f;f=f->next)
+                if(!f->owner&&f->module==module&&same_token(f->name,i->local_name)){
+                    fprintf(stderr,"line %zu: imported name '%.*s' conflicts with a local function\n",
+                            i->local_name.line,(int)i->local_name.len,i->local_name.start);exit(1);
+                }
+            bool found=false;
+            for(Function*f=p->functions;f;f=f->next)
+                if(!f->owner&&f->module==i->target&&same_token(f->name,i->imported_name)){
+                    found=true;break;
+                }
+            if(!found){
+                fprintf(stderr,"line %zu: module '%.*s' has no function '%.*s'\n",
+                        i->imported_name.line,(int)i->target->name.len,i->target->name.start,
+                        (int)i->imported_name.len,i->imported_name.start);exit(1);
+            }
+        }
+    }
+}
+
+Program parse_program(Arena*a,const char*path) {
+    Program p={0};
+    next_static_slot=0;
+    char *root_path=canonical_path(a,path,1);
+    Module*root=module_get(a,&p,root_path);
+    p.root_module=root;root->state=1;
+    char *source=read_file(a,root_path);
+    parse_module_source(a,&p,root,source);
+    root->state=2;
+    validate_module_imports(&p);
     resolve_program(&p);
     return p;
 }

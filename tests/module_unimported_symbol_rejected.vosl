@@ -1,0 +1,5 @@
+import "modules/math.vosl" as math;
+
+int main() {
+    return add(1, 2);
+}

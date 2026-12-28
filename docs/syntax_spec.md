@@ -6,9 +6,9 @@
 
 ## 1. Current Implementation Status (`vosc_boot`)
 
-* **Implemented:** variables and functions; integer-valued enums; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; dynamic collection handles; and Linux x86_64 ELF64 output.
+* **Implemented:** variables and functions; `.vosl` function modules and import aliases; integer-valued enums; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; dynamic collection handles; and Linux x86_64 ELF64 output.
 
-* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; collection literal/generic syntax; packed structs; module imports and foreign-language interop; and exception handling.
+* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; collection literal/generic syntax; packed structs; foreign-language interop; and exception handling.
 
 ## 2. Lexical Rules
 
@@ -92,6 +92,23 @@ void init_uart(var u64 base_addr) {
     // No return value required
 }
 ```
+
+### 4.1 `.vosl` Modules
+
+Imports load `.vosl` files relative to the importing file. Dotted module paths map to directories, and the `.vosl` extension is optional:
+
+```vos
+import math as m;
+from math import add as sum;
+
+int main() {
+    return sum(m.multiply(6, 7), 0);
+}
+```
+
+`import math;` binds the module under its final path component (`math` here), and `import math as m;` chooses a module alias. Module functions are called through that alias. `from math import add;` makes only the named top-level function available unqualified; `as` renames the imported function. Multiple names may be selected with commas.
+
+An import may also use a quoted file path, such as `import "lib/math.vosl" as m;`. Paths are resolved relative to the importing source file. Modules are loaded once, including when reached through multiple imports. In this bootstrap implementation, imports expose top-level functions; class/type imports and foreign-language interop are not supported yet.
 
 ## 5. Operators & Precedence (Highest to Lowest)
 

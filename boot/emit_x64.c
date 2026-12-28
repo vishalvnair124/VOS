@@ -69,6 +69,28 @@ typedef struct {
     Expr*input_exprs[MAX_INPUT_TEMPS];int32_t input_offsets[MAX_INPUT_TEMPS];size_t input_count;
 } EmitCtx;
 
+static Module *current_module(EmitCtx*x) {
+    return x->function&&x->function->module?x->function->module:x->program->root_module;
+}
+
+static ModuleImport *namespace_import(EmitCtx*x,Token alias) {
+    Module*module=current_module(x);
+    for(ModuleImport*i=module?module->imports:NULL;i;i=i->next)
+        if(!i->is_symbol&&same_token(i->alias,alias))return i;
+    return NULL;
+}
+
+static bool global_function_visible(EmitCtx*x,Function*f,Token name,Module*only_module) {
+    if(f->owner)return false;
+    if(only_module)return f->module==only_module&&same_token(f->name,name);
+    Module*module=current_module(x);
+    if(f->module==module&&same_token(f->name,name))return true;
+    for(ModuleImport*i=module?module->imports:NULL;i;i=i->next)
+        if(i->is_symbol&&same_token(i->local_name,name)&&i->target==f->module&&
+           same_token(i->imported_name,f->name))return true;
+    return false;
+}
+
 #define SCRATCH_RET 8000
 #define SCRATCH_ARRAY_PTR 8008
 #define SCRATCH_ARRAY_NEWLEN 8016
@@ -165,7 +187,7 @@ static void check_field_access(EmitCtx*x,Field*f,Token name) {
     }
 }
 
-static Function *resolve_overload(EmitCtx*,Class*,Token,ExprList*,bool,bool,bool);
+static Function *resolve_overload(EmitCtx*,Class*,Token,ExprList*,bool,bool,bool,Module*);
 
 static Token builtin_type(TokenKind kind) {
     Token t={.kind=kind};
@@ -268,29 +290,36 @@ static Token expr_type(EmitCtx*x,Expr*e) {
         }
         case EXPR_CALL:{
             if(e->lhs){
+                if(e->lhs->kind==EXPR_VAR&&!sym_find(x->st,e->lhs->name)){
+                    ModuleImport*module=namespace_import(x,e->lhs->name);
+                    if(module){
+                        Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false,module->target);
+                        return f?f->ret_type:(Token){0};
+                    }
+                }
                 if(collection_kind(collection_receiver_type(x,e->lhs))!=COLLECTION_NONE)
                     return collection_method_type(x,e);
                 if(e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER){
-                    Function*f=resolve_overload(x,x->current_class?x->current_class->base:NULL,e->name,e->args,false,true,false);
+                    Function*f=resolve_overload(x,x->current_class?x->current_class->base:NULL,e->name,e->args,false,true,false,NULL);
                     return f?f->ret_type:(Token){0};
                 }
                 if(e->lhs->kind==EXPR_VAR){
                     Class*owner=class_find(x->program,e->lhs->name);
                     if(owner){
-                        Function*f=resolve_overload(x,owner,e->name,e->args,false,true,false);
+                        Function*f=resolve_overload(x,owner,e->name,e->args,false,true,false,NULL);
                         return f?f->ret_type:(Token){0};
                     }
                 }
                 Class*c=class_find(x->program,expr_type(x,e->lhs));
-                Function*f=resolve_overload(x,c,e->name,e->args,false,true,false);
+                Function*f=resolve_overload(x,c,e->name,e->args,false,true,false,NULL);
                 return f?f->ret_type:(Token){0};
             }
             if(e->name.kind==TOK_SUPER){
                 Class*c=x->current_class?x->current_class->base:NULL;
-                Function*f=resolve_overload(x,c,c?c->name:e->name,e->args,false,true,true);
+                Function*f=resolve_overload(x,c,c?c->name:e->name,e->args,false,true,true,NULL);
                 return f?f->ret_type:(Token){0};
             }
-            Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false);
+            Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false,NULL);
             return f?f->ret_type:(Token){0};
         }
         case EXPR_UNARY:{
@@ -365,7 +394,8 @@ static void append_interface_scope(Class*interface,Class**scopes,size_t*count,un
 }
 
 static Function *resolve_overload(EmitCtx*x,Class*owner,Token name,ExprList*args,
-                                  bool global_only,bool include_ancestors,bool constructor) {
+                                  bool global_only,bool include_ancestors,bool constructor,
+                                  Module*global_module) {
     Function*best=NULL;size_t best_exact=0,best_defaults=SIZE_MAX,best_depth=SIZE_MAX;
     bool ambiguous=false;
     Class*scopes[256];size_t depths[256],scope_count=0;
@@ -384,8 +414,11 @@ static Function *resolve_overload(EmitCtx*x,Class*owner,Token name,ExprList*args
     for(size_t si=0;si<scope_count;si++){
         Class*scope=scopes[si];size_t depth=depths[si];
         for(Function*f=x->program->functions;f;f=f->next){
-            if(global_only?f->owner!=NULL:f->owner!=scope)continue;
-            if(!same_token(f->name,name))continue;
+            if(global_only){
+                if(!global_function_visible(x,f,name,global_module))continue;
+            }else{
+                if(f->owner!=scope||!same_token(f->name,name))continue;
+            }
             if(f->is_constructor!=constructor||f->is_destructor)continue;
             size_t exact=0,defaults=0;
             if(!overload_matches(x,f,args,&exact,&defaults))continue;
@@ -825,7 +858,7 @@ static bool class_has_destructor(Program*p,Class*c) {
 }
 
 static void emit_ctor_call(EmitCtx*x,Class*c,ExprList*args) {
-    Function*ctor=resolve_overload(x,c,c->name,args,false,false,true);
+    Function*ctor=resolve_overload(x,c,c->name,args,false,false,true,NULL);
     if(ctor){
         if(!can_access(ctor->access,ctor->owner,x)){
             fprintf(stderr,"line %zu: constructor for '%.*s' is not accessible here\n",ctor->name.line,(int)c->name.len,c->name.start);exit(1);
@@ -1573,9 +1606,21 @@ static void emit_method_call(EmitCtx*x,Expr*e) {
         emit_collection_method_call(x,e,collection_kind_now);return;
     }
     if(e->lhs&&e->lhs->kind==EXPR_VAR){
+        if(!sym_find(x->st,e->lhs->name)){
+            ModuleImport*module=namespace_import(x,e->lhs->name);
+            if(module){
+                Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false,module->target);
+                if(!f){
+                    fprintf(stderr,"line %zu: module '%.*s' has no matching function '%.*s'\n",
+                            e->name.line,(int)module->alias.len,module->alias.start,
+                            (int)e->name.len,e->name.start);exit(1);
+                }
+                emit_call_arguments(x,f,e->args,NULL,false,false);emit_call_fixup(x,f);return;
+            }
+        }
         Class*static_owner=class_find(x->program,e->lhs->name);
         if(static_owner){
-            Function*m=resolve_overload(x,static_owner,e->name,e->args,false,true,false);
+            Function*m=resolve_overload(x,static_owner,e->name,e->args,false,true,false,NULL);
             if(!m){fprintf(stderr,"line %zu: unknown static method or no matching overload\n",e->name.line);exit(1);}
             if(!m->is_static){fprintf(stderr,"line %zu: instance method '%.*s' cannot be called through class name\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
             if(!can_access(m->access,m->owner,x)){fprintf(stderr,"line %zu: method '%.*s' is not accessible here\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
@@ -1593,7 +1638,7 @@ static void emit_method_call(EmitCtx*x,Expr*e) {
         if(expr_list_count(e->args)!=1){fprintf(stderr,"line %zu: resize expects one size argument\n",e->name.line);exit(1);}
         emit_resize_array(x,e);return;
     }
-    Function*m=resolve_overload(x,c,e->name,e->args,false,true,false);
+    Function*m=resolve_overload(x,c,e->name,e->args,false,true,false,NULL);
     if(!m){fprintf(stderr,"line %zu: unknown method or no matching overload\n",e->name.line);exit(1);}
     if(m->is_static){fprintf(stderr,"line %zu: static method '%.*s' cannot be called through an object\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
     if(!can_access(m->access,m->owner,x)){
@@ -1775,7 +1820,7 @@ static void emit_expr(EmitCtx*x,Expr*e) {
                 fprintf(stderr,"line %zu: super constructor calls are only valid as the first statement of a constructor\n",e->name.line);exit(1);
             }
             {
-                Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false);
+                Function*f=resolve_overload(x,NULL,e->name,e->args,true,false,false,NULL);
                 if(!f){fprintf(stderr,"line %zu: no matching function overload for '%.*s'\n",e->name.line,(int)e->name.len,e->name.start);exit(1);}
                 emit_call_arguments(x,f,e->args,NULL,false,false);emit_call_fixup(x,f);
             }break;
@@ -2094,7 +2139,7 @@ static void emit_super_constructor(EmitCtx*x,ExprList*args) {
         fprintf(stderr,"line %zu: super(...) is only valid in a subclass constructor\n",x->function->name.line);exit(1);
     }
     Class*base=x->current_class->base;
-    Function*ctor=resolve_overload(x,base,base->name,args,false,false,true);
+    Function*ctor=resolve_overload(x,base,base->name,args,false,false,true,NULL);
     if(!ctor){
         if(expr_list_count(args)==0&&!class_has_constructor(x->program,base)){
             emit_ctor_call(x,base,NULL);return;
@@ -2365,7 +2410,8 @@ void compile_program(CodeBuf*c,Program*program,Arena*arena) {
         size_t main_addr=SIZE_MAX;
         for(size_t i=0;i<ac;i++){
             Function*f=addrs[i].function;
-            if(!f->owner&&f->name.len==4&&memcmp(f->name.start,"main",4)==0)main_addr=addrs[i].addr;
+            if(!f->owner&&f->module==program->root_module&&
+               f->name.len==4&&memcmp(f->name.start,"main",4)==0)main_addr=addrs[i].addr;
         }
         if(main_addr==SIZE_MAX){fprintf(stderr,"error: missing int main() function\n");exit(1);}
         int32_t rel=(int32_t)(main_addr-(start_call+5));memcpy(c->buf+start_call+1,&rel,4);

@@ -14,11 +14,7 @@ int main(int argc, char **argv) {
 
     Arena arena;
     arena_init(&arena, 16 * 1024 * 1024);
-    char *source = read_file(&arena, argv[1]);
-
-    Lexer lexer = {.arena = &arena, .src = source, .pos = 0, .line = 1};
-    lex_next(&lexer);
-    Program program = parse_program(&arena, &lexer);
+    Program program = parse_program(&arena, argv[1]);
 
     CodeBuf code = {
         .buf = (uint8_t *)arena_alloc(&arena, 256 * 1024),
