@@ -1,0 +1,44 @@
+table User {
+    name: string,
+    age: int
+}
+
+int main() {
+    var matrix<int> left = [[1, 2], [3, 4]];
+    var matrix<int> right = new matrix<int>(2, 2);
+    right.set(0, 0, 5);
+    right.set(0, 1, 6);
+    right.set(1, 0, 7);
+    right.set(1, 1, 8);
+
+    if (left[0][1] != 2 || left.get(1, 0) != 3 ||
+        left.rows() != 2 || left.cols() != 2 || left.size() != 4) {
+        return 1;
+    }
+    left[1][0] = 9;
+    if (left[1][0] != 9) {
+        return 2;
+    }
+
+    var matrix<int> sum = left + right;
+    var matrix<int> product = left * right;
+    var matrix<int> transposed = left.transpose();
+    if (sum[0][0] != 6 || sum[1][0] != 16 ||
+        product[0][0] != 19 || product[1][1] != 86 ||
+        transposed[0][1] != 9 || transposed.rows() != 2) {
+        return 3;
+    }
+
+    var matrix<double> decimals = [[1.0, 2.0], [3.0, 4.0]];
+    var matrix<double> doubled = decimals + decimals;
+    if (int(doubled[1][1]) != 8) {
+        return 4;
+    }
+
+    var User users = new User();
+    if (!users.add("Ana", 20) || !users.add("Bo", 31) || users.size() != 2) {
+        return 5;
+    }
+    print("${users[0].name}: ${users[0].age}, ${users[1].name}: ${users[1].age}\n");
+    return 42;
+}

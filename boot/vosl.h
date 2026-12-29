@@ -18,7 +18,7 @@ typedef enum {
     TOK_RETURN, TOK_PRINT, TOK_INPUT, TOK_STATIC,
     TOK_IF, TOK_ELSE, TOK_SWITCH, TOK_CASE, TOK_DEFAULT, TOK_WHILE, TOK_DO, TOK_FOR,
     TOK_IN, TOK_BREAK, TOK_CONTINUE,
-    TOK_CLASS, TOK_INTERFACE, TOK_IMPLEMENTS, TOK_STRUCT, TOK_ENUM, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
+    TOK_CLASS, TOK_INTERFACE, TOK_IMPLEMENTS, TOK_STRUCT, TOK_TABLE, TOK_ENUM, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_OVERRIDE, TOK_THIS,
     TOK_TRY, TOK_CATCH, TOK_FINALLY, TOK_THROW, TOK_THROWS,
     TOK_IMPORT, TOK_FROM, TOK_AS, TOK_EXTENDS, TOK_SUPER, TOK_NEW, TOK_FFI,
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACK, TOK_RBRACK,
@@ -51,16 +51,17 @@ bool tok_eq(Token token, const char *text);
 typedef enum {
     EXPR_INT, EXPR_FLOAT, EXPR_STR, EXPR_BOOL, EXPR_NULL, EXPR_VAR, EXPR_UNARY,
     EXPR_BIN, EXPR_ABS, EXPR_CALL, EXPR_INPUT, EXPR_CAST, EXPR_MEMBER, EXPR_INDEX,
-    EXPR_NEW_OBJECT, EXPR_NEW_ARRAY, EXPR_NEW_COLLECTION
+    EXPR_NEW_OBJECT, EXPR_NEW_ARRAY, EXPR_NEW_COLLECTION, EXPR_MATRIX_LITERAL
 } ExprKind;
 
 typedef struct Expr Expr;
 typedef struct ExprList { Expr *expr; struct ExprList *next; } ExprList;
 struct Expr {
     ExprKind kind;
-    Token name;
+    Token name, type_arg;
     uint64_t val;
     double fval;
+    size_t rows, cols;
     TokenKind op;
     Expr *lhs, *rhs, *arg1, *arg2;
     ExprList *args;
@@ -74,14 +75,14 @@ typedef enum {
 
 typedef struct Stmt {
     StmtKind kind;
-    Token name, str_lit, type;
+    Token name, str_lit, type, type_arg;
     TokenKind op;
     Expr *expr, *expr2, *expr3, *target;
     struct Stmt *a, *b, *next, *body, *else_body;
     struct Stmt *case_body, *default_body, *cases_next;
 } Stmt;
 
-typedef struct Param { Token name, type; bool has_default; Expr *def; struct Param *next; } Param;
+typedef struct Param { Token name, type, type_arg; bool has_default; Expr *def; struct Param *next; } Param;
 typedef struct Class Class;
 typedef struct Struct Struct;
 typedef struct Module Module;
@@ -137,7 +138,7 @@ struct Class {
     size_t field_count, size;
     uint32_t type_id;
     unsigned layout_state, inheritance_state;
-    bool is_interface;
+    bool is_interface, is_table;
     struct Class *next;
 };
 

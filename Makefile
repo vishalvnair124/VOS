@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra
-TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_switch_vosl operators_control_vosl classes_arrays_vosl inheritance_overloads_vosl inheritance_hierarchical_multilevel_vosl inheritance_interfaces_vosl input_vosl input_statement_vosl input_auto_vosl dynamic_input_arithmetic_vosl interpolation_conversion_vosl static_feature_vosl dynamic_collections_vosl enums_vosl modules_import_vosl
+TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_switch_vosl operators_control_vosl classes_arrays_vosl inheritance_overloads_vosl inheritance_hierarchical_multilevel_vosl inheritance_interfaces_vosl matrices_tables_vosl input_vosl input_statement_vosl input_auto_vosl dynamic_input_arithmetic_vosl interpolation_conversion_vosl static_feature_vosl dynamic_collections_vosl enums_vosl modules_import_vosl
 
 .PHONY: boot test clean
 
@@ -34,6 +34,7 @@ test: boot
 	run_test tests/inheritance_overloads.vosl inheritance_overloads_vosl 42 'inheritance and overloads pass\nderived-only dtor\nderived dtor\nbase dtor\nderived dtor\nbase dtor'; \
 	run_test tests/inheritance_hierarchical_multilevel.vosl inheritance_hierarchical_multilevel_vosl 42 'hierarchical and multilevel inheritance pass'; \
 	run_test tests/inheritance_interfaces.vosl inheritance_interfaces_vosl 42 'entity\nentity\nentity\nentity'; \
+	run_test tests/matrices_tables.vosl matrices_tables_vosl 42 'Ana: 20, Bo: 31'; \
 	./boot/vosc_boot tests/input.vosl -o input_vosl; \
 	set +e; printf '37\n' | ./input_vosl; code=$$?; set -e; \
 	printf 'tests/input.vosl: exit %s\n' "$$code"; test "$$code" -eq 37; \

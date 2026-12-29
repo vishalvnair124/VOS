@@ -15,6 +15,13 @@ static bool type_start(TokenKind k) {
            k==TOK_STAR||k==TOK_AT;
 }
 
+static Token parse_type_argument(Lexer*l) {
+    if(!type_start(l->cur.kind)){
+        fprintf(stderr,"line %zu: expected generic type argument\n",l->cur.line);exit(1);
+    }
+    Token type=l->cur;lex_next(l);return type;
+}
+
 Expr *parse_expr(Arena*,Lexer*);
 static Stmt *parse_block(Arena*,Lexer*);
 static Expr *parse_unary(Arena*,Lexer*);
@@ -45,6 +52,33 @@ static Expr *parse_primary(Arena*a,Lexer*l) {
     if(t.kind==TOK_TRUE||t.kind==TOK_FALSE){lex_next(l);Expr*e=new_expr(a,EXPR_BOOL);e->val=t.kind==TOK_TRUE;return e;}
     if(t.kind==TOK_NULL){lex_next(l);return new_expr(a,EXPR_NULL);}
     if(t.kind==TOK_LPAREN){lex_next(l);Expr*e=parse_expr(a,l);expect(l,TOK_RPAREN,"')'");return e;}
+    if(t.kind==TOK_LBRACK){
+        Expr*e=new_expr(a,EXPR_MATRIX_LITERAL);
+        ExprList*tail=NULL;
+        lex_next(l);
+        while(l->cur.kind!=TOK_RBRACK&&l->cur.kind!=TOK_EOF){
+            expect(l,TOK_LBRACK,"'[' starting matrix row");
+            size_t row_cols=0;
+            do{
+                ExprList*cell=(ExprList*)arena_alloc(a,sizeof(ExprList));memset(cell,0,sizeof(*cell));
+                cell->expr=parse_expr(a,l);
+                if(!e->args)e->args=cell;else tail->next=cell;
+                tail=cell;row_cols++;
+                if(l->cur.kind!=TOK_COMMA)break;
+                lex_next(l);
+            }while(true);
+            expect(l,TOK_RBRACK,"']' ending matrix row");
+            if(!row_cols){fprintf(stderr,"line %zu: matrix rows cannot be empty\n",t.line);exit(1);}
+            if(!e->rows)e->cols=row_cols;
+            else if(e->cols!=row_cols){fprintf(stderr,"line %zu: matrix literal rows must have equal lengths\n",t.line);exit(1);}
+            e->rows++;
+            if(l->cur.kind!=TOK_COMMA)break;
+            lex_next(l);
+        }
+        expect(l,TOK_RBRACK,"']' ending matrix literal");
+        if(!e->rows){fprintf(stderr,"line %zu: matrix literal cannot be empty\n",t.line);exit(1);}
+        return e;
+    }
     if(t.kind==TOK_BAR){
         lex_next(l);Expr*v=parse_unary(a,l);expect(l,TOK_BAR,"'|' absolute-value terminator");
         Expr*e=new_expr(a,EXPR_ABS);e->lhs=v;return e;
@@ -67,6 +101,12 @@ static Expr *parse_primary(Arena*a,Lexer*l) {
     }
     if(t.kind==TOK_NEW){
         lex_next(l);Token type=expect(l,TOK_IDENT,"class name");
+        if(tok_eq(type,"matrix")&&l->cur.kind==TOK_LT){
+            lex_next(l);Token element=parse_type_argument(l);
+            expect(l,TOK_GT,"'>'");
+            Expr*e=new_expr(a,EXPR_NEW_COLLECTION);e->name=type;e->type_arg=element;
+            parse_call_args(a,l,e);return e;
+        }
         if(collection_kind(type)!=COLLECTION_NONE){
             Expr*e=new_expr(a,EXPR_NEW_COLLECTION);e->name=type;
             parse_call_args(a,l,e);return e;
@@ -197,7 +237,10 @@ static Stmt *parse_stmt(Arena*a,Lexer*l) {
             s->type=l->cur;lex_next(l);s->name=expect(l,TOK_IDENT,"variable name");
         }else if(l->cur.kind==TOK_IDENT){
             Token first=l->cur;lex_next(l);
-            if(l->cur.kind==TOK_IDENT){s->type=first;s->name=l->cur;lex_next(l);}
+            if(tok_eq(first,"matrix")&&l->cur.kind==TOK_LT){
+                s->type=first;lex_next(l);s->type_arg=parse_type_argument(l);
+                expect(l,TOK_GT,"'>'");s->name=expect(l,TOK_IDENT,"variable name");
+            }else if(l->cur.kind==TOK_IDENT){s->type=first;s->name=l->cur;lex_next(l);}
             else s->name=first;
         }else s->name=expect(l,TOK_IDENT,"variable name");
         if(l->cur.kind==TOK_EQ){lex_next(l);s->expr=parse_expr(a,l);}
@@ -322,14 +365,17 @@ static void parse_params(Arena*a,Lexer*l,Param**head,Param**tail) {
     bool saw_default=false;
     for(;;){
         if(l->cur.kind==TOK_VAR)lex_next(l);
-        Token name,type={0};
+        Token name,type={0},type_arg={0};
         if(type_start(l->cur.kind)&&l->cur.kind!=TOK_IDENT){
             type=l->cur;lex_next(l);name=expect(l,TOK_IDENT,"parameter name");
         }else if(l->cur.kind==TOK_IDENT){
             Token first=l->cur;lex_next(l);
-            if(l->cur.kind==TOK_IDENT){type=first;name=l->cur;lex_next(l);}else name=first;
+            if(tok_eq(first,"matrix")&&l->cur.kind==TOK_LT){
+                type=first;lex_next(l);type_arg=parse_type_argument(l);expect(l,TOK_GT,"'>'");
+                name=expect(l,TOK_IDENT,"parameter name");
+            }else if(l->cur.kind==TOK_IDENT){type=first;name=l->cur;lex_next(l);}else name=first;
         }else name=expect(l,TOK_IDENT,"parameter name");
-        Param*p=(Param*)arena_alloc(a,sizeof(Param));memset(p,0,sizeof(*p));p->name=name;p->type=type;
+        Param*p=(Param*)arena_alloc(a,sizeof(Param));memset(p,0,sizeof(*p));p->name=name;p->type=type;p->type_arg=type_arg;
         if(l->cur.kind==TOK_EQ){lex_next(l);p->has_default=true;p->def=parse_expr(a,l);saw_default=true;}
         else if(saw_default){fprintf(stderr,"line %zu: parameters with defaults must be trailing\n",name.line);exit(1);}
         if(!*head)*head=p;else (*tail)->next=p;*tail=p;
@@ -653,6 +699,29 @@ static Class *parse_type_decl(Arena*a,Lexer*l,Program*p) {
     expect(l,TOK_RBRACE,"'}'");return c;
 }
 
+static Class *parse_table_decl(Arena*a,Lexer*l) {
+    expect(l,TOK_TABLE,"'table'");
+    Class*c=(Class*)arena_alloc(a,sizeof(Class));memset(c,0,sizeof(*c));
+    c->name=expect(l,TOK_IDENT,"table schema name");c->is_table=true;
+    expect(l,TOK_LBRACE,"'{'");
+    while(l->cur.kind!=TOK_RBRACE&&l->cur.kind!=TOK_EOF){
+        Field*f=(Field*)arena_alloc(a,sizeof(Field));memset(f,0,sizeof(*f));
+        f->name=expect(l,TOK_IDENT,"table column name");
+        expect(l,TOK_COLON,"':' after table column name");
+        f->type=l->cur;
+        if(!type_start(f->type.kind)){
+            fprintf(stderr,"line %zu: expected table column type\n",l->cur.line);exit(1);
+        }
+        lex_next(l);f->owner=c;f->access=ACCESS_PUBLIC;
+        if(!c->fields)c->fields=f;else c->fields_tail->next=f;c->fields_tail=f;
+        if(l->cur.kind==TOK_COMMA)lex_next(l);
+        else if(l->cur.kind!=TOK_RBRACE){fprintf(stderr,"line %zu: expected ',' or '}' after table column\n",l->cur.line);exit(1);}
+    }
+    expect(l,TOK_RBRACE,"'}'");
+    if(!c->fields){fprintf(stderr,"line %zu: table schema must declare at least one column\n",c->name.line);exit(1);}
+    return c;
+}
+
 static void parse_module_source(Arena*a,Program*p,Module*module,const char*source) {
     Lexer lexer={.arena=a,.src=source,.pos=0,.line=1};
     lex_next(&lexer);
@@ -670,6 +739,11 @@ static void parse_module_source(Arena*a,Program*p,Module*module,const char*sourc
         }
         if(l->cur.kind==TOK_CLASS||l->cur.kind==TOK_INTERFACE){
             Class*c=parse_type_decl(a,l,p);
+            if(!p->classes)p->classes=c;else{Class*tail=p->classes;while(tail->next)tail=tail->next;tail->next=c;}
+            continue;
+        }
+        if(l->cur.kind==TOK_TABLE){
+            Class*c=parse_table_decl(a,l);
             if(!p->classes)p->classes=c;else{Class*tail=p->classes;while(tail->next)tail=tail->next;tail->next=c;}
             continue;
         }

@@ -104,7 +104,32 @@ static bool global_function_visible(EmitCtx*x,Function*f,Token name,Module*only_
 #define SCRATCH_COLL_VALUE2 8080
 #define SCRATCH_COLL_CAP 8088
 #define SCRATCH_COLL_FOUND 8096
+#define SCRATCH_MATRIX_PTR 8104
+#define SCRATCH_MATRIX_ROWS 8112
+#define SCRATCH_MATRIX_COLS 8120
+#define SCRATCH_MATRIX_PRODUCT 8128
+#define SCRATCH_MATRIX_DATA 8136
+#define SCRATCH_MATRIX_OTHER 8144
+#define SCRATCH_MATRIX_OUT 8152
+#define SCRATCH_MATRIX_I 8160
+#define SCRATCH_MATRIX_J 8168
+#define SCRATCH_MATRIX_K 8176
+#define SCRATCH_MATRIX_VALUE 8184
+#define SCRATCH_TABLE_PTR 7904
+#define SCRATCH_TABLE_INDEX 7912
+#define SCRATCH_TABLE_ROW 7920
+#define SCRATCH_TABLE_BASE 7928
+#define SCRATCH_TABLE_VALUE0 7936
+#define SCRATCH_TABLE_VALUE1 7944
+#define SCRATCH_TABLE_VALUE2 7952
+#define SCRATCH_TABLE_VALUE3 7960
+#define SCRATCH_TABLE_VALUE4 7968
+#define SCRATCH_TABLE_VALUE5 7976
+#define SCRATCH_TABLE_VALUE6 7984
+#define SCRATCH_TABLE_VALUE7 7992
+#define SCRATCH_MATRIX_RHS_VALUE 8096
 #define MAX_COLLECTION_ITEMS 65536
+#define MAX_TABLE_ROWS 4096
 
 static int32_t input_temp_offset(EmitCtx*x,Expr*e) {
     for(size_t i=0;i<x->input_count;i++)if(x->input_exprs[i]==e)return x->input_offsets[i];
@@ -119,6 +144,47 @@ static int32_t input_temp_offset(EmitCtx*x,Expr*e) {
 static size_t class_size(Class*c) { return c->size; }
 
 static Token expr_type(EmitCtx*,Expr*);
+
+static bool is_matrix_type(Token type) {
+    return type.start&&tok_eq(type,"matrix");
+}
+
+static Token matrix_row_type(void) {
+    return (Token){.kind=TOK_IDENT,.start="matrix_row",.len=10};
+}
+
+static bool is_matrix_row_type(Token type) {
+    return type.start&&tok_eq(type,"matrix_row");
+}
+
+static Expr *matrix_root(Expr*e) {
+    while(e&&e->kind==EXPR_INDEX)e=e->lhs;
+    return e;
+}
+
+static Token matrix_element_type(EmitCtx*x,Expr*e) {
+    if(e&&e->kind==EXPR_BIN)return matrix_element_type(x,e->lhs);
+    if(e&&e->kind==EXPR_CALL&&e->lhs&&is_matrix_type(expr_type(x,e->lhs)))
+        return matrix_element_type(x,e->lhs);
+    Expr*root=matrix_root(e);
+    if(root&&root->kind==EXPR_VAR){
+        VSym*v=sym_find(x->st,root->name);
+        return v?v->element_type:(Token){0};
+    }
+    if(root&&root->kind==EXPR_NEW_COLLECTION)return root->type_arg;
+    if(root&&root->kind==EXPR_MATRIX_LITERAL)return root->type_arg;
+    return (Token){0};
+}
+
+static bool matrix_expression(EmitCtx*x,Expr*e) {
+    Token type=expr_type(x,e);
+    return is_matrix_type(type);
+}
+
+static Class *table_class(EmitCtx*x,Expr*e) {
+    Class*c=class_find(x->program,expr_type(x,e));
+    return c&&c->is_table?c:NULL;
+}
 
 static Class *expr_class(EmitCtx*x,Expr*e) {
     return e?class_find(x->program,expr_type(x,e)):NULL;
@@ -273,11 +339,16 @@ static Token expr_type(EmitCtx*x,Expr*e) {
             VSym*v=sym_find(x->st,e->name);return v?v->type:(Token){0};
         }
         case EXPR_NEW_OBJECT:case EXPR_NEW_ARRAY:case EXPR_NEW_COLLECTION:return e->name;
+        case EXPR_MATRIX_LITERAL:return (Token){.kind=TOK_IDENT,.start="matrix",.len=6};
         case EXPR_INDEX:{
             CollectionKind kind=collection_kind(collection_receiver_type(x,e->lhs));
             if(kind==COLLECTION_LIST||kind==COLLECTION_TUPLE||
                kind==COLLECTION_LINKED_LIST||kind==COLLECTION_CIRCULAR_LINKED_LIST)
                 return collection_value_type(x,e->lhs);
+            if(is_matrix_type(expr_type(x,e->lhs)))return matrix_row_type();
+            if(is_matrix_row_type(expr_type(x,e->lhs)))return matrix_element_type(x,e->lhs);
+            Class*table=table_class(x,e->lhs);
+            if(table)return table->name;
             return expr_type(x,e->lhs);
         }
         case EXPR_MEMBER:{
@@ -299,6 +370,17 @@ static Token expr_type(EmitCtx*x,Expr*e) {
                 }
                 if(collection_kind(collection_receiver_type(x,e->lhs))!=COLLECTION_NONE)
                     return collection_method_type(x,e);
+                if(matrix_expression(x,e->lhs)){
+                    if(tok_eq(e->name,"size")||tok_eq(e->name,"rows")||tok_eq(e->name,"cols"))
+                        return builtin_type(TOK_INT_TYPE);
+                    if(tok_eq(e->name,"transpose"))return (Token){.kind=TOK_IDENT,.start="matrix",.len=6};
+                    if(tok_eq(e->name,"get"))return matrix_element_type(x,e->lhs);
+                    if(tok_eq(e->name,"set"))return builtin_type(TOK_BOOL);
+                }
+                if(table_class(x,e->lhs)){
+                    if(tok_eq(e->name,"size"))return builtin_type(TOK_INT_TYPE);
+                    if(tok_eq(e->name,"add"))return builtin_type(TOK_BOOL);
+                }
                 if(e->lhs->kind==EXPR_VAR&&e->lhs->name.kind==TOK_SUPER){
                     Function*f=resolve_overload(x,x->current_class?x->current_class->base:NULL,e->name,e->args,false,true,false,NULL);
                     return f?f->ret_type:(Token){0};
@@ -335,6 +417,7 @@ static Token expr_type(EmitCtx*x,Expr*e) {
             if(e->op==TOK_EQEQ||e->op==TOK_NE||e->op==TOK_LT||e->op==TOK_LE||
                e->op==TOK_GT||e->op==TOK_GE||e->op==TOK_AND_AND||e->op==TOK_OR_OR)
                 return builtin_type(TOK_BOOL);
+            if(matrix_expression(x,e->lhs))return expr_type(x,e->lhs);
             Token left=expr_type(x,e->lhs),right=expr_type(x,e->rhs);
             return left.kind==TOK_DOUBLE||right.kind==TOK_DOUBLE?builtin_type(TOK_DOUBLE):builtin_type(TOK_INT_TYPE);
         }
@@ -460,6 +543,7 @@ static void emit_epilogue(CodeBuf*c) {
 }
 static void emit_expr(EmitCtx*,Expr*);
 static void emit_store_rax_rbp(CodeBuf*,int32_t);
+static void emit_load_rax_rbp(CodeBuf*,int32_t);
 
 static void emit_load_string(EmitCtx*x,Token t) {
     if(x->sp->count>=MAX_STRINGS){fprintf(stderr,"error: too many string literals\n");exit(1);}
@@ -875,6 +959,25 @@ static void emit_ctor_call(EmitCtx*x,Class*c,ExprList*args) {
     if(c->base)emit_ctor_call(x,c->base,NULL);
 }
 
+static void emit_new_table(EmitCtx*x,Class*c) {
+    CodeBuf*cb=x->cb;
+    uint64_t row_bytes=(uint64_t)MAX_TABLE_ROWS*class_size(c);
+    emit_mmap(cb,row_bytes);emit_store_rax_rbp(cb,SCRATCH_TABLE_BASE);
+    emit_mmap(cb,class_size(c)+24);emit_store_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x00);emit_u32(cb,c->type_id);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x40);emit_u8(cb,8);
+    emit_u32(cb,(uint32_t)(class_size(c)+24));
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x80);emit_u32(cb,(uint32_t)class_size(c));emit_u32(cb,0);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x80);emit_u32(cb,(uint32_t)(class_size(c)+8));emit_u32(cb,MAX_TABLE_ROWS);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_TABLE_BASE);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x90);emit_u32(cb,(uint32_t)(class_size(c)+16));
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+}
+
 static void emit_object_header(CodeBuf*cb,Class*c) {
     emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x00);emit_u32(cb,c->type_id);
     emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x40);emit_u8(cb,0x08);emit_u32(cb,(uint32_t)class_size(c));
@@ -884,6 +987,10 @@ static void emit_new_object(EmitCtx*x,Expr*e) {
     Class*c=class_find(x->program,e->name);
     if(!c){fprintf(stderr,"line %zu: unknown class\n",e->name.line);exit(1);}
     if(c->is_interface){fprintf(stderr,"line %zu: cannot instantiate an interface\n",e->name.line);exit(1);}
+    if(c->is_table){
+        if(expr_list_count(e->args)){fprintf(stderr,"line %zu: table constructor takes no arguments\n",e->name.line);exit(1);}
+        emit_new_table(x,c);return;
+    }
     emit_mmap(x->cb,class_size(c));
     emit_object_header(x->cb,c);
     emit_ctor_call(x,c,e->args);
@@ -946,6 +1053,410 @@ static void emit_collection_field_immediate(EmitCtx*x,uint8_t offset,uint32_t va
     CodeBuf*cb=x->cb;
     emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_COLL_PTR);
     emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x42);emit_u8(cb,offset);emit_u32(cb,value);
+}
+
+static void emit_matrix_allocate(EmitCtx*x) {
+    CodeBuf*cb=x->cb;
+    size_t failures[5],failure_count=0;
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_ROWS);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    failures[failure_count++]=emit_jcc(cb,0x8E);
+    emit_u8(cb,0x48);emit_u8(cb,0x3D);emit_u32(cb,MAX_COLLECTION_ITEMS);
+    failures[failure_count++]=emit_jcc(cb,0x87);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_COLS);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    failures[failure_count++]=emit_jcc(cb,0x8E);
+    emit_u8(cb,0x48);emit_u8(cb,0x3D);emit_u32(cb,MAX_COLLECTION_ITEMS);
+    failures[failure_count++]=emit_jcc(cb,0x87);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_ROWS);
+    emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_COLS);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+    emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+    emit_u8(cb,0x48);emit_u8(cb,0x3D);emit_u32(cb,MAX_COLLECTION_ITEMS);
+    failures[failure_count++]=emit_jcc(cb,0x87);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+
+    emit_mmap(cb,24);emit_store_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+    emit_mmap(cb,(uint64_t)MAX_COLLECTION_ITEMS*8);emit_store_rax_rbp(cb,SCRATCH_MATRIX_DATA);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_MATRIX_ROWS);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x10);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_MATRIX_COLS);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x50);emit_u8(cb,8);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_MATRIX_DATA);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x50);emit_u8(cb,16);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+    size_t done=emit_jmp(cb);
+    for(size_t i=0;i<failure_count;i++)patch_jump(cb,failures[i]);
+    emit_exit_failure(cb);patch_jump(cb,done);
+}
+
+static void emit_matrix_new(EmitCtx*x,Expr*e) {
+    if(!e->type_arg.start){
+        fprintf(stderr,"line %zu: matrix requires an element type such as matrix<int>\n",e->name.line);exit(1);
+    }
+    if(e->args&&e->args->expr&&e->args->expr->kind==EXPR_MATRIX_LITERAL){
+        if(e->args->next){
+            fprintf(stderr,"line %zu: matrix literal constructor accepts one literal\n",e->name.line);exit(1);
+        }
+        Expr*literal=e->args->expr;
+        literal->type_arg=e->type_arg;
+        emit_u8(x->cb,0x48);emit_u8(x->cb,0xC7);emit_u8(x->cb,0x85);
+        emit_i32(x->cb,-SCRATCH_MATRIX_ROWS);emit_u32(x->cb,(uint32_t)literal->rows);
+        emit_u8(x->cb,0x48);emit_u8(x->cb,0xC7);emit_u8(x->cb,0x85);
+        emit_i32(x->cb,-SCRATCH_MATRIX_COLS);emit_u32(x->cb,(uint32_t)literal->cols);
+        emit_matrix_allocate(x);
+        for(ExprList*cell=literal->args;cell;cell=cell->next){
+            Token actual=expr_type(x,cell->expr);
+            if(actual.start&&!same_token(actual,e->type_arg)){
+                fprintf(stderr,"line %zu: matrix literal element type does not match matrix<%.*s>\n",
+                        e->name.line,(int)e->type_arg.len,e->type_arg.start);exit(1);
+            }
+        }
+        size_t i=0;
+        for(ExprList*cell=literal->args;cell;cell=cell->next,i++){
+            emit_expr(x,cell->expr);emit_u8(x->cb,0x50);
+            emit_load_rax_rbp(x->cb,SCRATCH_MATRIX_DATA);
+            emit_u8(x->cb,0x48);emit_u8(x->cb,0x89);emit_u8(x->cb,0xC1);emit_u8(x->cb,0x58);
+            emit_u8(x->cb,0x48);emit_u8(x->cb,0x89);emit_u8(x->cb,0x81);
+            emit_i32(x->cb,(int32_t)(i*8));
+        }
+        emit_load_rax_rbp(x->cb,SCRATCH_MATRIX_OUT);return;
+    }
+    if(expr_list_count(e->args)!=2){
+        fprintf(stderr,"line %zu: matrix constructor expects row and column counts\n",e->name.line);exit(1);
+    }
+    emit_expr(x,e->args->expr);emit_store_rax_rbp(x->cb,SCRATCH_MATRIX_ROWS);
+    emit_expr(x,e->args->next->expr);emit_store_rax_rbp(x->cb,SCRATCH_MATRIX_COLS);
+    emit_matrix_allocate(x);
+}
+
+static void emit_matrix_index_address(EmitCtx*x,Expr*e) {
+    if(!e||e->kind!=EXPR_INDEX||!e->lhs||e->lhs->kind!=EXPR_INDEX){
+        fprintf(stderr,"line %zu: matrix access requires two indices\n",e?e->name.line:0);exit(1);
+    }
+    Expr*row=e->lhs;
+    Expr*root=row->lhs;
+    Token type=expr_type(x,root);
+    if(!is_matrix_type(type)){
+        fprintf(stderr,"line %zu: invalid matrix row access\n",e->name.line);exit(1);
+    }
+    emit_expr(x,row->rhs);emit_store_rax_rbp(x->cb,SCRATCH_MATRIX_I);
+    emit_expr(x,e->rhs);emit_store_rax_rbp(x->cb,SCRATCH_MATRIX_J);
+    emit_expr(x,root);emit_store_rax_rbp(x->cb,SCRATCH_MATRIX_PTR);
+    CodeBuf*cb=x->cb;size_t failures[4],count=0;
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);failures[count++]=emit_jcc(cb,0x88);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x10);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xD0);failures[count++]=emit_jcc(cb,0x83);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_J);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);failures[count++]=emit_jcc(cb,0x88);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x40);emit_u8(cb,8);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_J);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xD0);failures[count++]=emit_jcc(cb,0x83);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+    emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+    emit_u8(cb,0x48);emit_u8(cb,0x03);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_J);
+    emit_u8(cb,0x48);emit_u8(cb,0xC1);emit_u8(cb,0xE0);emit_u8(cb,3);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,16);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xCA);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+    emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xD0);
+    size_t done=emit_jmp(cb);
+    for(size_t i=0;i<count;i++)patch_jump(cb,failures[i]);
+    emit_exit_failure(cb);patch_jump(cb,done);
+}
+
+static void emit_table_index_address(EmitCtx*x,Expr*base,Expr*index,Class*c) {
+    CodeBuf*cb=x->cb;
+    emit_expr(x,index);emit_store_rax_rbp(cb,SCRATCH_TABLE_INDEX);
+    emit_expr(x,base);emit_store_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    size_t failures[2];
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
+    failures[0]=emit_jcc(cb,0x88);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x90);emit_u32(cb,(uint32_t)class_size(c));
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xD0);
+    failures[1]=emit_jcc(cb,0x83);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x90);emit_u32(cb,(uint32_t)(class_size(c)+16));
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_INDEX);
+    if(class_size(c)<=INT32_MAX){
+        emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)class_size(c));
+    }else{fprintf(stderr,"error: table row is too large\n");exit(1);}
+    emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xD0);
+    size_t done=emit_jmp(cb);
+    patch_jump(cb,failures[0]);patch_jump(cb,failures[1]);
+    emit_exit_failure(cb);patch_jump(cb,done);
+}
+
+static void emit_matrix_load_linear(EmitCtx*x,int32_t matrix_off,int32_t index_off) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,matrix_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x50);emit_u8(cb,16);
+    emit_load_rax_rbp(cb,index_off);
+    emit_u8(cb,0x48);emit_u8(cb,0xC1);emit_u8(cb,0xE0);emit_u8(cb,3);
+    emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xD0);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+}
+
+static void emit_matrix_store_linear(EmitCtx*x,int32_t matrix_off,int32_t index_off,int32_t value_off) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,matrix_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x50);emit_u8(cb,16);
+    emit_load_rax_rbp(cb,index_off);
+    emit_u8(cb,0x48);emit_u8(cb,0xC1);emit_u8(cb,0xE0);emit_u8(cb,3);
+    emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xD0);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);
+    emit_load_rax_rbp(cb,value_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x01);
+}
+
+static void emit_matrix_compute_index(EmitCtx*x,int32_t matrix_off,int32_t row_off,
+                                      int32_t col_off,int32_t index_off) {
+    CodeBuf*cb=x->cb;
+    emit_load_rax_rbp(cb,row_off);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,matrix_off);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+    emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+    emit_u8(cb,0x48);emit_u8(cb,0x03);emit_u8(cb,0x85);emit_i32(cb,-col_off);
+    emit_store_rax_rbp(cb,index_off);
+}
+
+static void emit_matrix_binary(EmitCtx*x,Expr*e) {
+    if(e->op!=TOK_PLUS&&e->op!=TOK_MINUS&&e->op!=TOK_STAR){
+        fprintf(stderr,"line %zu: matrices support only +, -, and * operators\n",e->name.line);exit(1);
+    }
+    Token left_type=matrix_element_type(x,e->lhs),right_type=matrix_element_type(x,e->rhs);
+    if(!left_type.start||!same_token(left_type,right_type)){
+        fprintf(stderr,"line %zu: matrix operations require matching element types\n",e->name.line);exit(1);
+    }
+    bool floating=left_type.kind==TOK_DOUBLE;
+    bool integer=left_type.kind==TOK_INT_TYPE||left_type.kind==TOK_U8||
+                 left_type.kind==TOK_U16||left_type.kind==TOK_U32||
+                 left_type.kind==TOK_U64||left_type.kind==TOK_USIZE;
+    if(!floating&&!integer){
+        fprintf(stderr,"line %zu: matrix algebra requires a numeric element type\n",e->name.line);exit(1);
+    }
+    CodeBuf*cb=x->cb;
+    emit_expr(x,e->lhs);emit_store_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_expr(x,e->rhs);emit_store_rax_rbp(cb,SCRATCH_MATRIX_OTHER);
+    size_t shape_failures[2],shape_count=0;
+    if(e->op==TOK_STAR){
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_OTHER);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x10);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xD1);
+        shape_failures[shape_count++]=emit_jcc(cb,0x85);
+    }else{
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x10);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_OTHER);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x08);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xCA);
+        shape_failures[shape_count++]=emit_jcc(cb,0x85);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x50);emit_u8(cb,8);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_OTHER);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xCA);
+        shape_failures[shape_count++]=emit_jcc(cb,0x85);
+    }
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_ROWS);
+    emit_load_rax_rbp(cb,e->op==TOK_STAR?SCRATCH_MATRIX_OTHER:SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x40);emit_u8(cb,8);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_COLS);
+    emit_matrix_allocate(x);
+
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);emit_u32(cb,0);
+    if(e->op==TOK_STAR){
+        size_t outer=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_ROWS);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t outer_done=emit_jcc(cb,0x83);
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_J);emit_u32(cb,0);
+        size_t middle=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_J);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_COLS);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t middle_done=emit_jcc(cb,0x83);
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_K);emit_u32(cb,0);
+        size_t inner=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_K);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+        emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t inner_done=emit_jcc(cb,0x83);
+        emit_matrix_compute_index(x,SCRATCH_MATRIX_PTR,SCRATCH_MATRIX_I,SCRATCH_MATRIX_K,SCRATCH_MATRIX_PRODUCT);
+        emit_matrix_load_linear(x,SCRATCH_MATRIX_PTR,SCRATCH_MATRIX_PRODUCT);
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+        emit_matrix_compute_index(x,SCRATCH_MATRIX_OTHER,SCRATCH_MATRIX_K,SCRATCH_MATRIX_J,SCRATCH_MATRIX_PRODUCT);
+        emit_matrix_load_linear(x,SCRATCH_MATRIX_OTHER,SCRATCH_MATRIX_PRODUCT);
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_RHS_VALUE);
+        emit_matrix_compute_index(x,SCRATCH_MATRIX_OUT,SCRATCH_MATRIX_I,SCRATCH_MATRIX_J,SCRATCH_MATRIX_PRODUCT);
+        if(floating){
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x6E);emit_u8(cb,0xC0);
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_RHS_VALUE);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x6E);emit_u8(cb,0xC8);
+            emit_u8(cb,0xF2);emit_u8(cb,0x0F);emit_u8(cb,0x59);emit_u8(cb,0xC1);
+            emit_matrix_load_linear(x,SCRATCH_MATRIX_OUT,SCRATCH_MATRIX_PRODUCT);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x6E);emit_u8(cb,0xD0);
+            emit_u8(cb,0xF2);emit_u8(cb,0x0F);emit_u8(cb,0x58);emit_u8(cb,0xC2);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x7E);emit_u8(cb,0xC0);
+        }else{
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_VALUE);emit_u8(cb,0x50);
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_RHS_VALUE);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+            emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+            emit_u8(cb,0x50);emit_matrix_load_linear(x,SCRATCH_MATRIX_OUT,SCRATCH_MATRIX_PRODUCT);
+            emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+            emit_u8(cb,0x48);emit_u8(cb,0x01);emit_u8(cb,0xC8);
+        }
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+        emit_matrix_store_linear(x,SCRATCH_MATRIX_OUT,SCRATCH_MATRIX_PRODUCT,SCRATCH_MATRIX_VALUE);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_K);
+        emit_u8(cb,0xE9);size_t inner_back=cb->len;emit_i32(cb,(int32_t)(inner-(inner_back+4)));
+        patch_jump(cb,inner_done);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_J);
+        emit_u8(cb,0xE9);size_t middle_back=cb->len;emit_i32(cb,(int32_t)(middle-(middle_back+4)));
+        patch_jump(cb,middle_done);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);
+        emit_u8(cb,0xE9);size_t outer_back=cb->len;emit_i32(cb,(int32_t)(outer-(outer_back+4)));
+        patch_jump(cb,outer_done);
+    }else{
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_K);
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);emit_u32(cb,0);
+        size_t loop=cb->len;
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_K);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+        size_t loop_done=emit_jcc(cb,0x83);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_store_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+        emit_matrix_load_linear(x,SCRATCH_MATRIX_PTR,SCRATCH_MATRIX_PRODUCT);
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+        emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_store_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+        emit_matrix_load_linear(x,SCRATCH_MATRIX_OTHER,SCRATCH_MATRIX_PRODUCT);
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_RHS_VALUE);
+        if(floating){
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x6E);emit_u8(cb,0xC0);
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_RHS_VALUE);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x6E);emit_u8(cb,0xC8);
+            emit_u8(cb,0xF2);emit_u8(cb,0x0F);emit_u8(cb,e->op==TOK_PLUS?0x58:0x5C);emit_u8(cb,0xC1);
+            emit_u8(cb,0x66);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0x7E);emit_u8(cb,0xC0);
+        }else{
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_VALUE);emit_u8(cb,0x50);
+            emit_load_rax_rbp(cb,SCRATCH_MATRIX_RHS_VALUE);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+            emit_u8(cb,0x48);emit_u8(cb,e->op==TOK_PLUS?0x01:0x29);emit_u8(cb,0xC8);
+        }
+        emit_store_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+        emit_matrix_store_linear(x,SCRATCH_MATRIX_OUT,SCRATCH_MATRIX_I,SCRATCH_MATRIX_VALUE);
+        emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);
+        emit_u8(cb,0xE9);size_t back=cb->len;emit_i32(cb,(int32_t)(loop-(back+4)));
+        patch_jump(cb,loop_done);
+    }
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+    size_t done=emit_jmp(cb);
+    for(size_t i=0;i<shape_count;i++)patch_jump(cb,shape_failures[i]);
+    emit_exit_failure(cb);patch_jump(cb,done);
+}
+
+static void emit_matrix_transpose(EmitCtx*x,Expr*receiver) {
+    CodeBuf*cb=x->cb;
+    emit_expr(x,receiver);emit_store_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x40);emit_u8(cb,8);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_ROWS);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_COLS);
+    emit_matrix_allocate(x);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);emit_u32(cb,0);
+    size_t outer=cb->len;
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,0);
+    emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t outer_done=emit_jcc(cb,0x83);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_J);emit_u32(cb,0);
+    size_t inner=cb->len;
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_J);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+    emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x39);emit_u8(cb,0xC8);
+    size_t inner_done=emit_jcc(cb,0x83);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_I);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_PTR);emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+    emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+    emit_u8(cb,0x48);emit_u8(cb,0x03);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_J);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+    emit_matrix_load_linear(x,SCRATCH_MATRIX_PTR,SCRATCH_MATRIX_PRODUCT);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_VALUE);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_J);emit_u8(cb,0x50);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+    emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+    emit_u8(cb,0x48);emit_u8(cb,0x03);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);
+    emit_store_rax_rbp(cb,SCRATCH_MATRIX_PRODUCT);
+    emit_matrix_store_linear(x,SCRATCH_MATRIX_OUT,SCRATCH_MATRIX_PRODUCT,SCRATCH_MATRIX_VALUE);
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_J);
+    emit_u8(cb,0xE9);size_t inner_back=cb->len;emit_i32(cb,(int32_t)(inner-(inner_back+4)));
+    patch_jump(cb,inner_done);
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_MATRIX_I);
+    emit_u8(cb,0xE9);size_t outer_back=cb->len;emit_i32(cb,(int32_t)(outer-(outer_back+4)));
+    patch_jump(cb,outer_done);
+    emit_load_rax_rbp(cb,SCRATCH_MATRIX_OUT);
+}
+
+static void emit_matrix_method_call(EmitCtx*x,Expr*e) {
+    CodeBuf*cb=x->cb;size_t argc=expr_list_count(e->args);
+    if(tok_eq(e->name,"transpose")){
+        if(argc){fprintf(stderr,"line %zu: transpose expects no arguments\n",e->name.line);exit(1);}
+        emit_matrix_transpose(x,e->lhs);return;
+    }
+    if(tok_eq(e->name,"rows")||tok_eq(e->name,"cols")||tok_eq(e->name,"size")){
+        if(argc){fprintf(stderr,"line %zu: matrix dimension query expects no arguments\n",e->name.line);exit(1);}
+        emit_expr(x,e->lhs);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x80);emit_u32(cb,tok_eq(e->name,"cols")?8:0);
+        if(tok_eq(e->name,"size")){
+            emit_u8(cb,0x50);emit_expr(x,e->lhs);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x48);emit_u8(cb,8);
+            emit_u8(cb,0x58);emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);
+        }
+        return;
+    }
+    if(tok_eq(e->name,"get")||tok_eq(e->name,"set")){
+        size_t expected=tok_eq(e->name,"get")?2:3;
+        if(argc!=expected){fprintf(stderr,"line %zu: matrix %.*s expects %zu arguments\n",
+                e->name.line,(int)e->name.len,e->name.start,expected);exit(1);}
+        Expr row={.kind=EXPR_INDEX,.lhs=e->lhs,.rhs=e->args->expr};
+        Expr cell={.kind=EXPR_INDEX,.lhs=&row,.rhs=e->args->next->expr,.name=e->name};
+        emit_matrix_index_address(x,&cell);
+        if(expected==2){emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x00);return;}
+        Token want=matrix_element_type(x,e->lhs),actual=expr_type(x,e->args->next->next->expr);
+        if(actual.start&&!same_token(want,actual)){
+            fprintf(stderr,"line %zu: matrix value type does not match matrix<%.*s>\n",
+                    e->name.line,(int)want.len,want.start);exit(1);
+        }
+        emit_u8(cb,0x50);emit_expr(x,e->args->next->next->expr);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x08);
+        emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,1);return;
+    }
+    fprintf(stderr,"line %zu: unsupported matrix operation '%.*s'\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
 }
 
 static void emit_collection_slot_address(EmitCtx*x,CollectionKind kind,int32_t index_off) {
@@ -1600,11 +2111,77 @@ static void emit_collection_method_call(EmitCtx*x,Expr*e,CollectionKind kind) {
     exit(1);
 }
 
+static void emit_table_method_call(EmitCtx*x,Expr*e,Class*table) {
+    CodeBuf*cb=x->cb;
+    size_t argc=expr_list_count(e->args);
+    if(tok_eq(e->name,"size")){
+        if(argc){fprintf(stderr,"line %zu: table size expects no arguments\n",e->name.line);exit(1);}
+        emit_expr(x,e->lhs);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x80);
+        emit_u32(cb,(uint32_t)class_size(table));return;
+    }
+    if(!tok_eq(e->name,"add")){
+        fprintf(stderr,"line %zu: unsupported table operation '%.*s'\n",e->name.line,(int)e->name.len,e->name.start);exit(1);
+    }
+    if(argc!=table->field_count||argc>8){
+        fprintf(stderr,"line %zu: table add expects %zu column values (maximum 8)\n",
+                e->name.line,table->field_count);exit(1);
+    }
+    static const int32_t value_offsets[]={SCRATCH_TABLE_VALUE0,SCRATCH_TABLE_VALUE1,
+        SCRATCH_TABLE_VALUE2,SCRATCH_TABLE_VALUE3,SCRATCH_TABLE_VALUE4,
+        SCRATCH_TABLE_VALUE5,SCRATCH_TABLE_VALUE6,SCRATCH_TABLE_VALUE7};
+    ExprList*a=e->args;size_t field_index=0;
+    for(Field*f=table->fields;f;f=f->next,field_index++,a=a->next){
+        bool exact=false;
+        if(!argument_type_matches(x,expr_type(x,a->expr),f->type,&exact)){
+            fprintf(stderr,"line %zu: table value type does not match column '%.*s'\n",
+                    e->name.line,(int)f->name.len,f->name.start);exit(1);
+        }
+        emit_expr(x,a->expr);emit_store_rax_rbp(cb,value_offsets[field_index]);
+    }
+    emit_expr(x,e->lhs);emit_store_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x80);emit_u32(cb,(uint32_t)class_size(table));
+    emit_u8(cb,0x48);emit_u8(cb,0x3D);emit_u32(cb,MAX_TABLE_ROWS);
+    size_t full=emit_jcc(cb,0x83);
+    emit_store_rax_rbp(cb,SCRATCH_TABLE_INDEX);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x80);emit_u32(cb,(uint32_t)(class_size(table)+16));
+    emit_store_rax_rbp(cb,SCRATCH_TABLE_BASE);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_INDEX);
+    emit_u8(cb,0x48);emit_u8(cb,0x69);emit_u8(cb,0xC0);emit_u32(cb,(uint32_t)class_size(table));
+    emit_u8(cb,0x48);emit_u8(cb,0x03);emit_u8(cb,0x85);emit_i32(cb,-SCRATCH_TABLE_BASE);
+    emit_store_rax_rbp(cb,SCRATCH_TABLE_ROW);
+
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_ROW);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x00);emit_u32(cb,table->type_id);
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_ROW);
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0x40);emit_u8(cb,8);
+    emit_u32(cb,(uint32_t)class_size(table));
+    field_index=0;
+    for(Field*f=table->fields;f;f=f->next,field_index++){
+        emit_load_rax_rbp(cb,value_offsets[field_index]);emit_u8(cb,0x50);
+        emit_load_rax_rbp(cb,SCRATCH_TABLE_ROW);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC1);
+        emit_u8(cb,0x58);
+        emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x81);emit_i32(cb,(int32_t)f->offset);
+    }
+    emit_load_rax_rbp(cb,SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x80);emit_u32(cb,(uint32_t)class_size(table));
+    emit_u8(cb,0x48);emit_u8(cb,0xFF);emit_u8(cb,0xC0);
+    emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x95);emit_i32(cb,-SCRATCH_TABLE_PTR);
+    emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0x82);emit_u32(cb,(uint32_t)class_size(table));
+    emit_u8(cb,0x48);emit_u8(cb,0xC7);emit_u8(cb,0xC0);emit_u32(cb,1);
+    size_t done=emit_jmp(cb);patch_jump(cb,full);emit_exit_failure(cb);patch_jump(cb,done);
+}
+
 static void emit_method_call(EmitCtx*x,Expr*e) {
     CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,e->lhs));
     if(collection_kind_now!=COLLECTION_NONE){
         emit_collection_method_call(x,e,collection_kind_now);return;
     }
+    if(matrix_expression(x,e->lhs)){emit_matrix_method_call(x,e);return;}
+    Class*table=table_class(x,e->lhs);
+    if(table){emit_table_method_call(x,e,table);return;}
     if(e->lhs&&e->lhs->kind==EXPR_VAR){
         if(!sym_find(x->st,e->lhs->name)){
             ModuleImport*module=namespace_import(x,e->lhs->name);
@@ -1652,6 +2229,13 @@ static void emit_method_call(EmitCtx*x,Expr*e) {
 }
 
 static void emit_index_address(EmitCtx*x,Expr*e) {
+    if(is_matrix_row_type(expr_type(x,e->lhs))){
+        emit_matrix_index_address(x,e);return;
+    }
+    Class*table=table_class(x,e->lhs);
+    if(table){
+        emit_table_index_address(x,e->lhs,e->rhs,table);return;
+    }
     CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,e->lhs));
     if(collection_kind_now!=COLLECTION_NONE){
         emit_collection_index_address(x,e->lhs,e->rhs,collection_kind_now);
@@ -1732,6 +2316,15 @@ static void emit_expr(EmitCtx*x,Expr*e) {
         }
         case EXPR_INDEX:
             {
+                if(is_matrix_row_type(expr_type(x,e->lhs))){
+                    emit_matrix_index_address(x,e);
+                    emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x00);
+                    break;
+                }
+                Class*table=table_class(x,e->lhs);
+                if(table){
+                    emit_table_index_address(x,e->lhs,e->rhs,table);break;
+                }
                 CollectionKind collection_kind_now=collection_kind(collection_receiver_type(x,e->lhs));
                 if(collection_kind_now!=COLLECTION_NONE){
                     emit_collection_index_address(x,e->lhs,e->rhs,collection_kind_now);
@@ -1745,7 +2338,11 @@ static void emit_expr(EmitCtx*x,Expr*e) {
         case EXPR_NEW_ARRAY:
             fprintf(stderr,"line %zu: object arrays can only be initialized in a variable declaration\n",e->name.line);exit(1);
         case EXPR_NEW_COLLECTION:
-            emit_collection_new(x,e);break;
+            if(is_matrix_type(e->name))emit_matrix_new(x,e);
+            else emit_collection_new(x,e);
+            break;
+        case EXPR_MATRIX_LITERAL:
+            fprintf(stderr,"line %zu: matrix literal requires an explicit matrix<type> declaration\n",e->name.line);exit(1);
         case EXPR_UNARY:
             emit_numeric_expr(x,e->lhs);
             if(e->op==TOK_MINUS){emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xD8);}
@@ -1825,6 +2422,9 @@ static void emit_expr(EmitCtx*x,Expr*e) {
                 emit_call_arguments(x,f,e->args,NULL,false,false);emit_call_fixup(x,f);
             }break;
         case EXPR_BIN:{
+            if(matrix_expression(x,e->lhs)){
+                emit_matrix_binary(x,e);break;
+            }
             if(e->op==TOK_AND_AND||e->op==TOK_OR_OR){
                 emit_numeric_expr(x,e->lhs);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
                 size_t short_circuit=c->len;
@@ -2041,6 +2641,13 @@ static void emit_unmap_object(EmitCtx*x,int32_t ptr_off,Class*c) {
     CodeBuf*cb=x->cb;
     emit_load_rax_rbp(cb,ptr_off);emit_u8(cb,0x48);emit_u8(cb,0x85);emit_u8(cb,0xC0);
     size_t null_object=cb->len;emit_u8(cb,0x0F);emit_u8(cb,0x84);emit_i32(cb,0);
+    if(c->is_table){
+        emit_load_rax_rbp(cb,ptr_off);
+        emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0xB8);
+        emit_u32(cb,(uint32_t)(class_size(c)+16));
+        emit_u8(cb,0x48);emit_u8(cb,0xBE);emit_u64(cb,(uint64_t)MAX_TABLE_ROWS*class_size(c));
+        emit_u8(cb,0xB8);emit_u32(cb,11);emit_u8(cb,0x0F);emit_u8(cb,0x05);
+    }
     emit_load_rax_rbp(cb,ptr_off);emit_destroy_pointer(x,c);
     emit_load_rax_rbp(cb,ptr_off);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
     emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x77);emit_u8(cb,0x08);
@@ -2053,6 +2660,16 @@ static void emit_cleanup_locals(EmitCtx*x,bool preserve_rax) {
     for(size_t si=x->st->count;si>0;si--){
         VSym*v=&x->st->items[si-1];
         if(!v->is_owned)continue;
+        if(is_matrix_type(v->type)){
+            emit_load_rax_rbp(cb,v->off);
+            emit_u8(cb,0x48);emit_u8(cb,0x8B);emit_u8(cb,0x78);emit_u8(cb,16);
+            emit_u8(cb,0x48);emit_u8(cb,0xBE);emit_u64(cb,(uint64_t)MAX_COLLECTION_ITEMS*8);
+            emit_u8(cb,0xB8);emit_u32(cb,11);emit_u8(cb,0x0F);emit_u8(cb,0x05);
+            emit_load_rax_rbp(cb,v->off);emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xC7);
+            emit_u8(cb,0x48);emit_u8(cb,0xBE);emit_u64(cb,24);
+            emit_u8(cb,0xB8);emit_u32(cb,11);emit_u8(cb,0x0F);emit_u8(cb,0x05);
+            continue;
+        }
         Class*c=v->type.start?class_find(x->program,v->type):NULL;
         if(!c)continue;
         if(v->is_array){
@@ -2171,8 +2788,39 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                 }
                 if(!type.start&&s->expr&&
                    (s->expr->kind==EXPR_NEW_OBJECT||s->expr->kind==EXPR_NEW_ARRAY))type=s->expr->name;
+                if(!type.start&&s->expr&&s->expr->kind==EXPR_NEW_COLLECTION)type=s->expr->name;
                 if(!type.start&&s->expr)type=expr_type(x,s->expr);
                 VSym*v=sym_add_typed(x->st,s->name,type,x->program);
+                if(is_matrix_type(type)){
+                    v->element_type=s->type_arg;
+                    if(!v->element_type.start&&s->expr&&s->expr->kind==EXPR_NEW_COLLECTION)
+                        v->element_type=s->expr->type_arg;
+                    if(!v->element_type.start){
+                        fprintf(stderr,"line %zu: matrix variables require an element type\n",s->name.line);exit(1);
+                    }
+                    if(s->expr&&s->expr->kind==EXPR_MATRIX_LITERAL){
+                        s->expr->type_arg=v->element_type;
+                        ExprList literal_arg={.expr=s->expr};
+                        Expr matrix_init={.kind=EXPR_NEW_COLLECTION,.name=type,.type_arg=v->element_type,.args=&literal_arg};
+                        emit_matrix_new(x,&matrix_init);
+                    }else if(s->expr&&s->expr->kind==EXPR_NEW_COLLECTION&&is_matrix_type(s->expr->name)){
+                        if(!same_token(s->expr->type_arg,v->element_type)){
+                            fprintf(stderr,"line %zu: matrix initializer type does not match declaration\n",s->name.line);exit(1);
+                        }
+                        emit_matrix_new(x,s->expr);
+                    }else if(s->expr&&matrix_expression(x,s->expr)){
+                        Token source_element=matrix_element_type(x,s->expr);
+                        if(source_element.start&&!same_token(source_element,v->element_type)){
+                            fprintf(stderr,"line %zu: matrix initializer element type does not match declaration\n",s->name.line);exit(1);
+                        }
+                        v->is_owned=true;emit_expr(x,s->expr);
+                    }else{
+                        fprintf(stderr,"line %zu: matrix initializer must be a matrix literal or matrix constructor\n",s->name.line);exit(1);
+                    }
+                    v->is_owned=true;
+                    emit_store_rax_rbp(c,v->off);
+                    break;
+                }
                 if(s->expr&&s->expr->kind==EXPR_NEW_COLLECTION){
                     CollectionKind collection_kind_now=collection_kind(s->expr->name);
                     if(collection_kind_now==COLLECTION_LIST||
@@ -2368,7 +3016,10 @@ void compile_program(CodeBuf*c,Program*program,Arena*arena) {
                 Token this_name={.kind=TOK_IDENT,.start="this",.len=4,.line=f->name.line};
                 VSym*this_sym=sym_add(&st,this_name);this_sym->type=f->owner->name;
             }
-            for(Param*p=f->params;p;p=p->next)sym_add_typed(&st,p->name,p->type,program);
+            for(Param*p=f->params;p;p=p->next){
+                VSym*v=sym_add_typed(&st,p->name,p->type,program);
+                v->element_type=p->type_arg;
+            }
             EmitCtx x={.cb=c,.st=&st,.sp=&sp,.calls=&calls,.statics=&statics,.loop=&loop,.arena=arena,.program=program,.function=f,.current_class=f->owner};
             emit_u8(c,0x55);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xE5);
             emit_u8(c,0x48);emit_u8(c,0x81);emit_u8(c,0xEC);emit_u32(c,8192);

@@ -6,9 +6,9 @@
 
 ## 1. Current Implementation Status (`vosc_boot`)
 
-* **Implemented:** variables and functions; `.vosl` function modules and import aliases; integer-valued enums; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; dynamic collection handles; and Linux x86_64 ELF64 output.
+* **Implemented:** variables and functions; `.vosl` function modules and import aliases; integer-valued enums; `int`, `double`, `bool`, strings, and unsigned integer types; arithmetic, bitwise, comparison, and logical operators; input/output; conditionals, switches, loops; classes, constructors, methods, single class inheritance, and abstract interfaces; dynamic collection handles; typed matrices and schema-backed tables; and Linux x86_64 ELF64 output.
 
-* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; collection literal/generic syntax; packed structs; foreign-language interop; and exception handling.
+* **Planned, not implemented by `vosc_boot`:** freestanding output; raw pointers and hardware memory regions; generic syntax for other dynamic collections; packed structs; foreign-language interop; and exception handling.
 
 ## 2. Lexical Rules
 
@@ -290,6 +290,44 @@ var circular_queue cq = new circular_queue(64);
 var vring ring = new vring(64);
 var linked_list links = new linked_list();
 var circular_linked_list circle = new circular_linked_list();
+```
+
+### 7.2 Matrices and Tables
+
+Matrices are two-dimensional typed values. A literal must be rectangular, and indexing can read
+or assign an element. `get` and `set` are also available; `rows`, `cols`, and `size` report
+dimensions. `transpose` returns a transposed matrix. `+` and `-` require equal dimensions, while
+`*` performs matrix multiplication; these algebra operators support numeric element types.
+Dimension and index accesses are checked at runtime.
+
+```vos
+var matrix<int> left = [[1, 2], [3, 4]];
+var matrix<int> right = new matrix<int>(2, 2);
+right.set(0, 0, 5);
+left[1][0] = 9;
+
+var matrix<int> sum = left + right;
+var matrix<int> product = left * right;
+var matrix<int> transposed = left.transpose();
+var int cell = sum.get(0, 0);
+```
+
+Tables are declared as named schemas whose fields become typed columns. Construct a schema
+value, append rows with `add` in column order, then access rows and columns by index and name.
+`size` returns the number of rows.
+
+```vos
+table User {
+    name: string,
+    age: int
+}
+
+int main() {
+    var User users = new User();
+    users.add("Ana", 20);
+    var string name = users[0].name;
+    return users[0].age;
+}
 ```
 
 ### 7.3 Enums
