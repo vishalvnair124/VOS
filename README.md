@@ -4,6 +4,8 @@
 
 VOS Language is designed so you only need **one language** for the entire computing stack: write a 120-byte bootloader or GPU kernel with explicit CPU cache control, build reactive mobile/desktop/web UI frameworks with hot reload, and seamlessly call existing **C, C++, Rust, Python, Java, C#, Go, JavaScript, PHP, and Dart** libraries with zero memory copies.
 
+The project's next and defining goal is interoperability: letting a single .vosl program call Java and Python libraries directly, in the same process, with no REST API, no subprocess, and no file-based data exchange. The pitch is "one line, same process" — where today's options (GraalVM, Py4J, JPype) require heavy setup or separate runtimes.
+
 ---
 
 ## Core Vision: From Silicon to Frameworks
