@@ -1,0 +1,6 @@
+int main() {
+    var matrix<int> values = [[1]];
+    var matrix<double> decimals = [[1.0]];
+    values = decimals;
+    return 0;
+}

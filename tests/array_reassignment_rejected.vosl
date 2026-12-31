@@ -1,0 +1,8 @@
+class Item {}
+
+int main() {
+    var Item items = new Item[2]();
+    var Item other = new Item[2]();
+    items = other;
+    return 0;
+}

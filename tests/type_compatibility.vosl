@@ -1,0 +1,33 @@
+class Base {
+}
+
+class Derived extends Base {
+}
+
+enum Direction {
+    North
+}
+
+int accepts_base(var Base value) {
+    return 1;
+}
+
+int accepts_direction(var Direction value) {
+    return 2;
+}
+
+int main() {
+    var Base object = new Derived();
+    var Direction facing = Direction.North;
+    var string empty = null;
+    var u8 byte = 255;
+    var u16 port = 65535;
+    var u32 flags = 4294967295;
+    var u64 address = 0x8000000000000000;
+    var usize size = 1024;
+    if (accepts_base(object) != 1 || accepts_base(null) != 1 ||
+        accepts_direction(facing) != 2 || accepts_direction(Direction.North) != 2) {
+        return 1;
+    }
+    return 42;
+}

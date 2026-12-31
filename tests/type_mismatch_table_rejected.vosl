@@ -1,0 +1,10 @@
+table Person {
+    name: string,
+    age: int
+}
+
+int main() {
+    var Person people = new Person();
+    people.add("Ana", "twenty");
+    return 0;
+}

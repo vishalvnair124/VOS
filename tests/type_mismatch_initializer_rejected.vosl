@@ -1,0 +1,4 @@
+int main() {
+    var int number = "hi";
+    return 0;
+}

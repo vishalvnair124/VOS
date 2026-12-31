@@ -1,0 +1,5 @@
+int main() {
+    var u32 flags = 1;
+    var int signed_value = flags;
+    return 0;
+}

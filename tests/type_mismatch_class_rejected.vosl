@@ -1,0 +1,10 @@
+class First {
+}
+
+class Second {
+}
+
+int main() {
+    var First value = new Second();
+    return 0;
+}

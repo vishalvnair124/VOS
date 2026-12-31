@@ -1,0 +1,4 @@
+int main() {
+    var double value = double(1) + double(2);
+    return 0;
+}

@@ -1,0 +1,6 @@
+int main() {
+    if ("hi") {
+        return 1;
+    }
+    return 0;
+}

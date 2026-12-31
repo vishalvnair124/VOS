@@ -1,0 +1,7 @@
+class Settings {
+    public var int limit = 10;
+}
+
+int main() {
+    return 0;
+}

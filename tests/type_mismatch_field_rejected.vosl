@@ -1,0 +1,9 @@
+class Box {
+    public var int value;
+}
+
+int main() {
+    var Box box = new Box();
+    box.value = "hi";
+    return 0;
+}

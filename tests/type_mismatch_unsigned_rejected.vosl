@@ -1,0 +1,4 @@
+int main() {
+    var u32 flags = "not an integer";
+    return 0;
+}

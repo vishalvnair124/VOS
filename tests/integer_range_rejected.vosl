@@ -1,0 +1,4 @@
+int main() {
+    var u8 byte = 256;
+    return 0;
+}

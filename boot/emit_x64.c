@@ -63,6 +63,26 @@ static void patch_jump(CodeBuf*c,size_t patch) {
     int32_t disp=(int32_t)(c->len-(patch+5));if(c->buf[patch]==0x0F)disp=(int32_t)(c->len-(patch+6));
     size_t pos=patch+(c->buf[patch]==0x0F?2:1);memcpy(c->buf+pos,&disp,4);
 }
+static void emit_division_by_zero_check(CodeBuf*c) {
+    static const char message[]="Runtime error: division or modulo by zero\n";
+    emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC9);
+    size_t nonzero=c->len;emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,0);
+    emit_u8(c,0xB8);emit_u32(c,1);
+    emit_u8(c,0xBF);emit_u32(c,2);
+    emit_u8(c,0x48);emit_u8(c,0x8D);emit_u8(c,0x35);
+    size_t message_disp=c->len;emit_i32(c,0);
+    emit_u8(c,0xBA);emit_u32(c,(uint32_t)(sizeof(message)-1));
+    emit_u8(c,0x0F);emit_u8(c,0x05);
+    emit_u8(c,0xB8);emit_u32(c,60);
+    emit_u8(c,0xBF);emit_u32(c,1);
+    emit_u8(c,0x0F);emit_u8(c,0x05);
+    emit_u8(c,0x0F);emit_u8(c,0x0B);
+    size_t message_pos=c->len;
+    int32_t message_offset=(int32_t)(message_pos-(message_disp+4));
+    memcpy(c->buf+message_disp,&message_offset,sizeof(message_offset));
+    for(size_t i=0;i<sizeof(message)-1;i++)emit_u8(c,(uint8_t)message[i]);
+    patch_jump(c,nonzero);
+}
 typedef struct {
     CodeBuf*cb;SymTable*st;StringPool*sp;CallFixPool*calls;StaticPool*statics;LoopCtx*loop;
     Arena*arena;Program*program;Function*function;Class*current_class;
@@ -144,6 +164,7 @@ static int32_t input_temp_offset(EmitCtx*x,Expr*e) {
 static size_t class_size(Class*c) { return c->size; }
 
 static Token expr_type(EmitCtx*,Expr*);
+static bool is_integer_type(TokenKind);
 
 static bool is_matrix_type(Token type) {
     return type.start&&tok_eq(type,"matrix");
@@ -271,6 +292,90 @@ static Token builtin_type(TokenKind kind) {
         default:break;
     }
     return t;
+}
+
+static bool is_integer_value(EmitCtx*x,Token type) {
+    return is_integer_type(type.kind)||type.kind==TOK_INPUT_VALUE||enum_find(x->program,type);
+}
+
+static bool integer_literal_value(Expr*e,uint64_t*value,bool*negative) {
+    if(e&&e->kind==EXPR_INT){*value=e->val;*negative=false;return true;}
+    if(e&&e->kind==EXPR_UNARY&&e->op==TOK_MINUS&&e->lhs&&e->lhs->kind==EXPR_INT){
+        *value=e->lhs->val;*negative=true;return true;
+    }
+    return false;
+}
+
+static bool is_integer_literal_expression(Expr*e) {
+    uint64_t value;bool negative;
+    return integer_literal_value(e,&value,&negative);
+}
+
+static bool integer_literal_fits(Expr*e,Token type) {
+    uint64_t value=0;bool negative=false;
+    if(!integer_literal_value(e,&value,&negative))return false;
+    if(type.kind==TOK_INT_TYPE)
+        return negative?value<=((uint64_t)INT64_MAX+1):value<=(uint64_t)INT64_MAX;
+    if(negative)return false;
+    switch(type.kind){
+        case TOK_U8:return value<=UINT8_MAX;
+        case TOK_U16:return value<=UINT16_MAX;
+        case TOK_U32:return value<=UINT32_MAX;
+        case TOK_U64:case TOK_USIZE:return true;
+        default:return false;
+    }
+}
+
+static bool integer_operands_match(EmitCtx*x,Token left,Expr*left_expr,
+                                   Token right,Expr*right_expr) {
+    if(!is_integer_value(x,left)||!is_integer_value(x,right))return false;
+    if(left.kind==TOK_INPUT_VALUE||right.kind==TOK_INPUT_VALUE)return true;
+    if(same_token(left,right)){
+        if(is_integer_type(left.kind)&&is_integer_literal_expression(left_expr))
+            return integer_literal_fits(left_expr,right);
+        if(is_integer_type(right.kind)&&is_integer_literal_expression(right_expr))
+            return integer_literal_fits(right_expr,left);
+        return true;
+    }
+    if(enum_find(x->program,left)&&right.kind==TOK_INT_TYPE&&right_expr&&
+       right_expr->kind==EXPR_MEMBER&&right_expr->lhs&&right_expr->lhs->kind==EXPR_VAR&&
+       same_token(right_expr->lhs->name,left))return true;
+    if(enum_find(x->program,right)&&left.kind==TOK_INT_TYPE&&left_expr&&
+       left_expr->kind==EXPR_MEMBER&&left_expr->lhs&&left_expr->lhs->kind==EXPR_VAR&&
+       same_token(left_expr->lhs->name,right))return true;
+    if(enum_find(x->program,left)&&right.kind==TOK_INT_TYPE&&is_integer_literal_expression(right_expr))return true;
+    if(enum_find(x->program,right)&&left.kind==TOK_INT_TYPE&&is_integer_literal_expression(left_expr))return true;
+    return integer_literal_fits(left_expr,right)||integer_literal_fits(right_expr,left);
+}
+
+static size_t expression_line(EmitCtx*x,Expr*e) {
+    if(e&&e->name.line)return e->name.line;
+    if(e&&e->lhs&&e->lhs->name.line)return e->lhs->name.line;
+    return x->function?x->function->name.line:1;
+}
+
+static void invalid_operator_types(EmitCtx*x,Expr*e,Token left,Token right) {
+    const char*left_name=left.start?left.start:"unknown";
+    const char*right_name=right.start?right.start:"unknown";
+    fprintf(stderr,"line %zu: operator does not support operand types '%.*s' and '%.*s'\n",
+            expression_line(x,e),(int)(left.start?left.len:7),left_name,
+            (int)(right.start?right.len:7),right_name);exit(1);
+}
+
+static bool equality_types_match(EmitCtx*x,Token left,Token right) {
+    if(!left.start||!right.start)return true;
+    if(left.kind==TOK_NULL){
+        return right.kind==TOK_NULL||right.kind==TOK_STRING||class_find(x->program,right);
+    }
+    if(right.kind==TOK_NULL){
+        return left.kind==TOK_STRING||class_find(x->program,left);
+    }
+    if(same_token(left,right))return left.kind!=TOK_DOUBLE;
+    if(integer_operands_match(x,left,NULL,right,NULL))return true;
+    Class*left_class=class_find(x->program,left);
+    Class*right_class=class_find(x->program,right);
+    return left_class&&right_class&&
+           (is_subclass(left_class,right_class)||is_subclass(right_class,left_class));
 }
 
 static Token collection_receiver_type(EmitCtx*x,Expr*e) {
@@ -405,21 +510,78 @@ static Token expr_type(EmitCtx*x,Expr*e) {
             return f?f->ret_type:(Token){0};
         }
         case EXPR_UNARY:{
-            if(e->op==TOK_BANG)return builtin_type(TOK_BOOL);
             Token operand=expr_type(x,e->lhs);
+            if(operand.start){
+                bool supported=e->op==TOK_BANG?
+                    (operand.kind==TOK_BOOL||is_integer_value(x,operand)):
+                    is_integer_value(x,operand);
+                if(!supported){
+                    Token no_right={0};invalid_operator_types(x,e,operand,no_right);
+                }
+            }
+            if(e->op==TOK_BANG)return builtin_type(TOK_BOOL);
             return operand.kind==TOK_INPUT_VALUE?builtin_type(TOK_INT_TYPE):operand;
         }
         case EXPR_ABS:{
             Token operand=expr_type(x,e->lhs);
+            if(operand.start&&!is_integer_value(x,operand)){
+                Token no_right={0};invalid_operator_types(x,e,operand,no_right);
+            }
             return operand.kind==TOK_INPUT_VALUE?builtin_type(TOK_INT_TYPE):operand;
         }
         case EXPR_BIN:{
-            if(e->op==TOK_EQEQ||e->op==TOK_NE||e->op==TOK_LT||e->op==TOK_LE||
-               e->op==TOK_GT||e->op==TOK_GE||e->op==TOK_AND_AND||e->op==TOK_OR_OR)
-                return builtin_type(TOK_BOOL);
             if(matrix_expression(x,e->lhs))return expr_type(x,e->lhs);
             Token left=expr_type(x,e->lhs),right=expr_type(x,e->rhs);
-            return left.kind==TOK_DOUBLE||right.kind==TOK_DOUBLE?builtin_type(TOK_DOUBLE):builtin_type(TOK_INT_TYPE);
+            if(e->op==TOK_EQ||e->op==TOK_PLUS_EQ||e->op==TOK_MINUS_EQ||
+               e->op==TOK_STAR_EQ||e->op==TOK_SLASH_EQ||e->op==TOK_PERCENT_EQ||
+               e->op==TOK_AND_EQ||e->op==TOK_OR_EQ||e->op==TOK_SHL_EQ||e->op==TOK_SHR_EQ){
+                fprintf(stderr,"line %zu: assignment expressions are not supported\n",expression_line(x,e));exit(1);
+            }
+            if(e->op==TOK_EQEQ||e->op==TOK_NE){
+                if(!equality_types_match(x,left,right)&&
+                   !integer_operands_match(x,left,e->lhs,right,e->rhs))
+                    invalid_operator_types(x,e,left,right);
+                return builtin_type(TOK_BOOL);
+            }
+            if(e->op==TOK_LT||e->op==TOK_LE||e->op==TOK_GT||e->op==TOK_GE){
+                if(left.start&&right.start&&
+                   ((left.kind==TOK_DOUBLE||right.kind==TOK_DOUBLE)||
+                    !integer_operands_match(x,left,e->lhs,right,e->rhs)))
+                    invalid_operator_types(x,e,left,right);
+                return builtin_type(TOK_BOOL);
+            }
+            if(e->op==TOK_AND_AND||e->op==TOK_OR_OR){
+                bool left_condition=left.kind==TOK_BOOL||is_integer_value(x,left);
+                bool right_condition=right.kind==TOK_BOOL||is_integer_value(x,right);
+                if(left.start&&right.start&&(!left_condition||!right_condition))
+                    invalid_operator_types(x,e,left,right);
+                return builtin_type(TOK_BOOL);
+            }
+            if(e->op==TOK_AND||e->op==TOK_BAR||e->op==TOK_XOR||
+               e->op==TOK_SHL||e->op==TOK_SHR){
+                if(left.start&&right.start&&
+                   !integer_operands_match(x,left,e->lhs,right,e->rhs))
+                    invalid_operator_types(x,e,left,right);
+                if(e->op==TOK_SHL||e->op==TOK_SHR)
+                    return is_integer_type(left.kind)?left:builtin_type(TOK_INT_TYPE);
+                if(is_integer_type(left.kind)&&integer_literal_fits(e->rhs,left))return left;
+                if(is_integer_type(right.kind)&&integer_literal_fits(e->lhs,right))return right;
+                return is_integer_type(left.kind)?left:builtin_type(TOK_INT_TYPE);
+            }
+            if(e->op==TOK_PLUS||e->op==TOK_MINUS||e->op==TOK_STAR||
+               e->op==TOK_SLASH||e->op==TOK_PERCENT||e->op==TOK_CARET){
+                if(left.start&&right.start&&(left.kind==TOK_DOUBLE||right.kind==TOK_DOUBLE)){
+                    fprintf(stderr,"line %zu: scalar double arithmetic is not supported by the bootstrap compiler\n",
+                            expression_line(x,e));exit(1);
+                }
+                if(left.start&&right.start&&
+                   !integer_operands_match(x,left,e->lhs,right,e->rhs))
+                    invalid_operator_types(x,e,left,right);
+            }
+            if(left.kind==TOK_DOUBLE||right.kind==TOK_DOUBLE)return builtin_type(TOK_DOUBLE);
+            if(is_integer_type(left.kind)&&integer_literal_fits(e->rhs,left))return left;
+            if(is_integer_type(right.kind)&&integer_literal_fits(e->lhs,right))return right;
+            return is_integer_type(left.kind)?left:builtin_type(TOK_INT_TYPE);
         }
         case EXPR_INPUT:return (Token){.kind=TOK_INPUT_VALUE,.start="input_value",.len=11};
         case EXPR_CAST:return e->name;
@@ -436,16 +598,86 @@ static Token param_type(EmitCtx*x,Param*p) {
     return p->has_default?expr_type(x,p->def):(Token){0};
 }
 
-static bool argument_type_matches(EmitCtx*x,Token actual,Token expected,bool*exact) {
-    if(!actual.start||!expected.start)return true;
+static bool expr_is_array(EmitCtx*x,Expr*e) {
+    if(!e)return false;
+    if(e->kind==EXPR_NEW_ARRAY)return true;
+    if(e->kind==EXPR_VAR){
+        VSym*v=sym_find(x->st,e->name);
+        return v&&v->is_array;
+    }
+    return false;
+}
+
+static bool argument_type_matches(EmitCtx*x,Token actual,Token expected,bool*exact,Expr*value) {
+    if(!actual.start||expr_is_array(x,value))return false;
+    if(!expected.start)return true;
+    if(is_integer_type(expected.kind)&&is_integer_literal_expression(value)&&
+       !integer_literal_fits(value,expected))return false;
     if(actual.kind==TOK_NULL){
         Class*expected_class=class_find(x->program,expected);
         return expected_class||expected.kind==TOK_STRING;
     }
     if(same_token(actual,expected)){*exact=true;return true;}
+    if(is_integer_type(actual.kind)&&is_integer_type(expected.kind))
+        return integer_literal_fits(value,expected);
+    if(enum_find(x->program,expected)&&actual.kind==TOK_INT_TYPE&&value&&
+       value->kind==EXPR_MEMBER&&value->lhs&&value->lhs->kind==EXPR_VAR&&
+       same_token(value->lhs->name,expected)&&enum_value_find(enum_find(x->program,expected),value->name)){
+        *exact=true;return true;
+    }
     Class*actual_class=class_find(x->program,actual);
     Class*expected_class=class_find(x->program,expected);
     return actual_class&&expected_class&&is_subclass(actual_class,expected_class);
+}
+
+static void require_value_type(EmitCtx*x,Expr*value,Token expected,Token where,const char*context) {
+    Token actual=expr_type(x,value);bool exact=false;
+    if(!actual.start)return;
+    if(argument_type_matches(x,actual,expected,&exact,value))return;
+    const char*actual_name=actual.start?actual.start:"unknown";
+    const char*expected_name=expected.start?expected.start:"unknown";
+    int actual_len=actual.start?(int)actual.len:7;
+    int expected_len=expected.start?(int)expected.len:7;
+    fprintf(stderr,"line %zu: type mismatch in %s: expected '%.*s', got '%.*s'\n",
+            where.line,context,expected_len,expected_name,
+            actual_len,actual_name);
+    exit(1);
+}
+
+static void require_condition_type(EmitCtx*x,Expr*value,Token where) {
+    Token actual=expr_type(x,value);
+    if(!actual.start)return;
+    if(actual.kind==TOK_BOOL||is_integer_value(x,actual))return;
+    fprintf(stderr,"line %zu: condition must be boolean or integer, got '%.*s'\n",
+            where.line,(int)actual.len,actual.start);exit(1);
+}
+
+static void require_integer_expression(EmitCtx*x,Expr*value,Token where,const char*context) {
+    Token actual=expr_type(x,value);
+    if(!actual.start)return;
+    if(is_integer_value(x,actual))return;
+    fprintf(stderr,"line %zu: %s requires an integer value, got '%.*s'\n",
+            where.line,context,(int)actual.len,actual.start);exit(1);
+}
+
+static bool known_type(EmitCtx*x,Token type) {
+    if(type.kind==TOK_INT_TYPE||type.kind==TOK_DOUBLE||type.kind==TOK_STRING||
+       type.kind==TOK_BOOL||type.kind==TOK_U8||type.kind==TOK_U16||
+       type.kind==TOK_U32||type.kind==TOK_U64||type.kind==TOK_USIZE||
+       type.kind==TOK_VOID)return true;
+    return class_find(x->program,type)||enum_find(x->program,type)||
+           struct_find_decl(x->program,x->current_class,type)||
+           collection_kind(type)!=COLLECTION_NONE||is_matrix_type(type);
+}
+
+static void require_known_type(EmitCtx*x,Token type,Token where,const char*context,bool allow_void) {
+    if(type.kind==TOK_VOID&&!allow_void){
+        fprintf(stderr,"line %zu: void is not a valid %s type\n",where.line,context);exit(1);
+    }
+    if(!known_type(x,type)){
+        fprintf(stderr,"line %zu: unknown %s type '%.*s'\n",
+                where.line,context,(int)type.len,type.start?type.start:"unknown");exit(1);
+    }
 }
 
 static bool overload_matches(EmitCtx*x,Function*f,ExprList*args,size_t*exact_count,size_t*defaults) {
@@ -456,7 +688,7 @@ static bool overload_matches(EmitCtx*x,Function*f,ExprList*args,size_t*exact_cou
     for(;p;p=p->next){
         if(arg){
             bool exact=false;
-            if(!argument_type_matches(x,expr_type(x,arg->expr),param_type(x,p),&exact))return false;
+            if(!argument_type_matches(x,expr_type(x,arg->expr),param_type(x,p),&exact,arg->expr))return false;
             if(exact)(*exact_count)++;
             arg=arg->next;
         }else{
@@ -2133,7 +2365,7 @@ static void emit_table_method_call(EmitCtx*x,Expr*e,Class*table) {
     ExprList*a=e->args;size_t field_index=0;
     for(Field*f=table->fields;f;f=f->next,field_index++,a=a->next){
         bool exact=false;
-        if(!argument_type_matches(x,expr_type(x,a->expr),f->type,&exact)){
+        if(!argument_type_matches(x,expr_type(x,a->expr),f->type,&exact,a->expr)){
             fprintf(stderr,"line %zu: table value type does not match column '%.*s'\n",
                     e->name.line,(int)f->name.len,f->name.start);exit(1);
         }
@@ -2447,7 +2679,7 @@ static void emit_expr(EmitCtx*x,Expr*e) {
             if(e->op==TOK_PLUS){emit_u8(c,0x48);emit_u8(c,0x01);emit_u8(c,0xC8);}
             else if(e->op==TOK_MINUS){emit_u8(c,0x48);emit_u8(c,0x29);emit_u8(c,0xC8);}
             else if(e->op==TOK_STAR){emit_u8(c,0x48);emit_u8(c,0x0F);emit_u8(c,0xAF);emit_u8(c,0xC1);}
-            else if(e->op==TOK_SLASH||e->op==TOK_PERCENT){emit_u8(c,0x48);emit_u8(c,0x99);emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xF9);if(e->op==TOK_PERCENT){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xD0);}}
+            else if(e->op==TOK_SLASH||e->op==TOK_PERCENT){emit_division_by_zero_check(c);emit_u8(c,0x48);emit_u8(c,0x99);emit_u8(c,0x48);emit_u8(c,0xF7);emit_u8(c,0xF9);if(e->op==TOK_PERCENT){emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xD0);}}
             else if(e->op==TOK_AND){emit_u8(c,0x48);emit_u8(c,0x21);emit_u8(c,0xC8);}
             else if(e->op==TOK_BAR){emit_u8(c,0x48);emit_u8(c,0x09);emit_u8(c,0xC8);}
             else if(e->op==TOK_XOR){emit_u8(c,0x48);emit_u8(c,0x31);emit_u8(c,0xC8);}
@@ -2738,6 +2970,7 @@ static void emit_compound_op(CodeBuf*cb,TokenKind op) {
     else if(op==TOK_MINUS_EQ){emit_u8(cb,0x48);emit_u8(cb,0x29);emit_u8(cb,0xC8);}
     else if(op==TOK_STAR_EQ){emit_u8(cb,0x48);emit_u8(cb,0x0F);emit_u8(cb,0xAF);emit_u8(cb,0xC1);}
     else if(op==TOK_SLASH_EQ||op==TOK_PERCENT_EQ){
+        emit_division_by_zero_check(cb);
         emit_u8(cb,0x48);emit_u8(cb,0x99);emit_u8(cb,0x48);emit_u8(cb,0xF7);emit_u8(cb,0xF9);
         if(op==TOK_PERCENT_EQ){emit_u8(cb,0x48);emit_u8(cb,0x89);emit_u8(cb,0xD0);}
     }else if(op==TOK_SHL_EQ){emit_u8(cb,0x48);emit_u8(cb,0xD3);emit_u8(cb,0xE0);}
@@ -2790,6 +3023,22 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                    (s->expr->kind==EXPR_NEW_OBJECT||s->expr->kind==EXPR_NEW_ARRAY))type=s->expr->name;
                 if(!type.start&&s->expr&&s->expr->kind==EXPR_NEW_COLLECTION)type=s->expr->name;
                 if(!type.start&&s->expr)type=expr_type(x,s->expr);
+                if(!type.start&&!s->expr){
+                    fprintf(stderr,"line %zu: variable requires a type or initializer\n",s->name.line);exit(1);
+                }
+                if(type.start&&type.kind!=TOK_INPUT_VALUE)
+                    require_known_type(x,type,s->name,"variable",false);
+                if(s->expr&&s->expr->kind==EXPR_NEW_ARRAY){
+                    if(!class_find(x->program,type)||!same_token(type,s->expr->name)){
+                        fprintf(stderr,"line %zu: type mismatch: array element type '%.*s' does not match variable type '%.*s'\n",
+                                s->name.line,(int)s->expr->name.len,s->expr->name.start,
+                                (int)type.len,type.start);exit(1);
+                    }
+                }else if(s->expr&&expr_is_array(x,s->expr)){
+                    fprintf(stderr,"line %zu: array values cannot be copied into another variable\n",s->name.line);exit(1);
+                }else if(s->expr&&type.start&&!is_matrix_type(type)){
+                    require_value_type(x,s->expr,type,s->name,"variable initializer");
+                }
                 VSym*v=sym_add_typed(x->st,s->name,type,x->program);
                 if(is_matrix_type(type)){
                     v->element_type=s->type_arg;
@@ -2838,7 +3087,7 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                     emit_store_rax_rbp(c,v->off);
                 }else
                 if(s->expr&&s->expr->kind==EXPR_NEW_ARRAY){
-                    sym_add_len_slot(x->st,v);v->is_owned=true;emit_array_init(x,s->expr,v);
+                    v->is_array=true;sym_add_len_slot(x->st,v);v->is_owned=true;emit_array_init(x,s->expr,v);
                 }else{
                     if(s->expr&&s->expr->kind==EXPR_NEW_OBJECT)v->is_owned=true;
                     emit_expr(x,s->expr);emit_store_rax_rbp(c,v->off);
@@ -2850,12 +3099,36 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                     fprintf(stderr,"line %zu: input values must be converted with int(value) before numeric operations\n",s->name.line);exit(1);
                 }
                 if(s->op==TOK_INC||s->op==TOK_DEC){
+                    if(!is_integer_type(expr_type(x,s->target).kind)){
+                        fprintf(stderr,"line %zu: increment and decrement require an integer target\n",s->name.line);exit(1);
+                    }
                     emit_expr(x,s->target);
                     emit_u8(c,0x48);emit_u8(c,0xFF);emit_u8(c,(uint8_t)(s->op==TOK_INC?0xC0:0xC8));
                     emit_store_target(x,s->target);break;
                 }
-                if(s->op==TOK_EQ)emit_expr(x,s->expr);
-                else{
+                if(s->op==TOK_EQ){
+                    if(expr_is_array(x,s->target)||expr_is_array(x,s->expr)){
+                        fprintf(stderr,"line %zu: array reassignment is not supported\n",s->name.line);exit(1);
+                    }
+                    Token target_type=expr_type(x,s->target);
+                    if(is_matrix_type(target_type)){
+                        Token target_element=matrix_element_type(x,s->target);
+                        Token source_element=matrix_element_type(x,s->expr);
+                        if(!matrix_expression(x,s->expr)||!target_element.start||
+                           !source_element.start||!same_token(target_element,source_element)){
+                            fprintf(stderr,"line %zu: matrix assignment requires matching element types\n",s->name.line);exit(1);
+                        }
+                    }else require_value_type(x,s->expr,target_type,s->name,"assignment");
+                    emit_expr(x,s->expr);
+                }else{
+                    if(!is_integer_type(expr_type(x,s->target).kind)||
+                       !is_integer_type(expr_type(x,s->expr).kind)){
+                        fprintf(stderr,"line %zu: compound arithmetic requires integer operands\n",s->name.line);exit(1);
+                    }
+                    bool exact=false;
+                    if(!argument_type_matches(x,expr_type(x,s->expr),expr_type(x,s->target),&exact,s->expr)){
+                        fprintf(stderr,"line %zu: compound assignment operand type does not match target type\n",s->name.line);exit(1);
+                    }
                     emit_expr(x,s->target);emit_u8(c,0x50);emit_expr(x,s->expr);
                     emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1);emit_u8(c,0x58);
                     emit_compound_op(c,s->op);
@@ -2865,6 +3138,12 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
             case STMT_RETURN:
                 if(s->expr&&expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
                     fprintf(stderr,"line %zu: convert dynamic input before returning it\n",s->name.line);exit(1);
+                }
+                if(s->expr){
+                    if(x->function->ret_type.kind==TOK_VOID){
+                        fprintf(stderr,"line %zu: void function cannot return a value\n",s->name.line);exit(1);
+                    }
+                    require_value_type(x,s->expr,x->function->ret_type,x->function->name,"return value");
                 }
                 if(s->expr)emit_expr(x,s->expr);else{emit_u8(c,0x31);emit_u8(c,0xC0);}
                 emit_cleanup_locals(x,true);
@@ -2881,6 +3160,7 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                 if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
                     fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
                 }
+                require_condition_type(x,s->expr,x->function->name);
                 emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
                 size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
                 emit_stmt(x,s->body);
@@ -2892,6 +3172,7 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                 if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
                     fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
                 }
+                require_condition_type(x,s->expr,x->function->name);
                 size_t start=c->len,oldb=x->loop->break_count,oldc=x->loop->continue_count;
                 emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
                 size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
@@ -2907,6 +3188,7 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                 if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
                     fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
                 }
+                require_condition_type(x,s->expr,x->function->name);
                 emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
                 emit_u8(c,0x0F);emit_u8(c,0x85);emit_i32(c,(int32_t)(start-(c->len)));
                 break;
@@ -2915,8 +3197,10 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                 if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE||expr_type(x,s->expr2).kind==TOK_INPUT_VALUE){
                     fprintf(stderr,"line %zu: convert dynamic input before using it in a loop range\n",x->function->name.line);exit(1);
                 }
+                require_integer_expression(x,s->expr,s->name,"loop range");
+                require_integer_expression(x,s->expr2,s->name,"loop range");
                 size_t oldb=x->loop->break_count,oldc=x->loop->continue_count;
-                VSym*v=sym_add(x->st,s->name);emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);
+                VSym*v=sym_add_typed(x->st,s->name,builtin_type(TOK_INT_TYPE),x->program);emit_expr(x,s->expr);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);
                 size_t start=c->len;
                 emit_u8(c,0x48);emit_u8(c,0x8B);emit_u8(c,0x85);emit_i32(c,-v->off);emit_u8(c,0x50);
                 emit_expr(x,s->expr2);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1);emit_u8(c,0x58);
@@ -2933,8 +3217,15 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                     fprintf(stderr,"line %zu: convert dynamic input before using it as a condition\n",x->function->name.line);exit(1);
                 }
                 size_t oldb=x->loop->break_count,oldc=x->loop->continue_count;
-                emit_expr(x,s->expr);VSym*v=sym_add(x->st,s->name);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);
+                Token loop_type=s->type.start?s->type:builtin_type(TOK_INT_TYPE);
+                if(!is_integer_value(x,loop_type)){
+                    fprintf(stderr,"line %zu: for-loop variable must have an integer type\n",s->name.line);exit(1);
+                }
+                require_known_type(x,loop_type,s->name,"loop variable",false);
+                if(s->expr)require_value_type(x,s->expr,loop_type,s->name,"loop initializer");
+                emit_expr(x,s->expr);VSym*v=sym_add_typed(x->st,s->name,loop_type,x->program);emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0x85);emit_i32(c,-v->off);
                 size_t start=c->len;
+                require_condition_type(x,s->expr2,s->name);
                 emit_expr(x,s->expr2);emit_u8(c,0x48);emit_u8(c,0x85);emit_u8(c,0xC0);
                 size_t je=c->len;emit_u8(c,0x0F);emit_u8(c,0x84);emit_i32(c,0);
                 emit_stmt(x,s->body);
@@ -2955,6 +3246,12 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                 if(expr_type(x,s->expr).kind==TOK_INPUT_VALUE){
                     fprintf(stderr,"line %zu: convert dynamic input before using it in a switch\n",x->function->name.line);exit(1);
                 }
+                Token switch_type=expr_type(x,s->expr);
+                if(switch_type.start&&switch_type.kind!=TOK_BOOL&&!is_integer_value(x,switch_type)&&
+                   switch_type.kind!=TOK_STRING&&!class_find(x->program,switch_type)){
+                    fprintf(stderr,"line %zu: switch value must be an integer, boolean, string, enum, or class\n",
+                            x->function->name.line);exit(1);
+                }
                 size_t oldb=x->loop->break_count;
                 emit_expr(x,s->expr);emit_u8(c,0x49);emit_u8(c,0x89);emit_u8(c,0xC0); /* r8 = switch value */
                 size_t matches[128]={0};size_t nm=0;
@@ -2962,6 +3259,9 @@ static void emit_stmt(EmitCtx*x,Stmt*s) {
                     if(expr_type(x,q->expr).kind==TOK_INPUT_VALUE){
                         fprintf(stderr,"line %zu: convert dynamic input before using it in a switch\n",x->function->name.line);exit(1);
                     }
+                    if(!equality_types_match(x,switch_type,expr_type(x,q->expr))&&
+                       !integer_operands_match(x,switch_type,s->expr,expr_type(x,q->expr),q->expr))
+                        invalid_operator_types(x,q->expr,switch_type,expr_type(x,q->expr));
                     emit_expr(x,q->expr);
                     emit_u8(c,0x48);emit_u8(c,0x89);emit_u8(c,0xC1); /* rcx=case */
                     emit_u8(c,0x4C);emit_u8(c,0x89);emit_u8(c,0xC0); /* rax=r8 */
@@ -2989,8 +3289,43 @@ void compile_program(CodeBuf*c,Program*program,Arena*arena) {
         SymTable setup_syms={0};
         EmitCtx setup={.cb=c,.st=&setup_syms,.sp=&sp,.calls=&calls,.statics=&statics,.loop=&loop,
                        .arena=arena,.program=program,.function=NULL,.current_class=NULL};
+        for(Class*cl=program->classes;cl;cl=cl->next){
+            setup.current_class=cl;
+            for(Field*f=cl->fields;f;f=f->next){
+                if(f->type.start)require_known_type(&setup,f->type,f->name,"field",false);
+                if(f->init&&!f->is_static){
+                    fprintf(stderr,"line %zu: instance field initializers are not supported; initialize the field in a constructor\n",
+                            f->name.line);exit(1);
+                }
+                if(f->is_static&&f->init&&f->type.start)
+                    require_value_type(&setup,f->init,f->type,f->name,"static field initializer");
+            }
+        }
+        setup.current_class=NULL;
+        for(Function*f=program->functions;f;f=f->next){
+            SymTable signature_syms={0};
+            if(f->owner&&!f->is_static){
+                Token this_name={.kind=TOK_IDENT,.start="this",.len=4,.line=f->name.line};
+                VSym*this_sym=sym_add(&signature_syms,this_name);this_sym->type=f->owner->name;
+            }
+            for(Param*p=f->params;p;p=p->next){
+                VSym*v=sym_add_typed(&signature_syms,p->name,p->type,program);
+                v->element_type=p->type_arg;
+            }
+            EmitCtx signature={.cb=c,.st=&signature_syms,.sp=&sp,.calls=&calls,.statics=&statics,
+                               .loop=&loop,.arena=arena,.program=program,.function=f,
+                               .current_class=f->owner};
+            require_known_type(&signature,f->ret_type,f->name,"return",true);
+            for(Param*p=f->params;p;p=p->next){
+                if(p->type.start)require_known_type(&signature,p->type,p->name,"parameter",false);
+                if(p->type_arg.start)require_known_type(&signature,p->type_arg,p->name,"parameter element",false);
+                if(p->has_default)
+                    require_value_type(&signature,p->def,param_type(&signature,p),p->name,"default argument");
+            }
+        }
         size_t static_slot_count=0;
         for(Class*cl=program->classes;cl;cl=cl->next){
+            setup.current_class=cl;
             for(Field*f=cl->fields;f;f=f->next){
                 if(!f->is_static)continue;
                 if(f->static_slot+1>static_slot_count)static_slot_count=f->static_slot+1;
@@ -3000,6 +3335,7 @@ void compile_program(CodeBuf*c,Program*program,Arena*arena) {
                 }
             }
         }
+        setup.current_class=NULL;
 
         size_t start_call=c->len;
         emit_u8(c,0xE8);emit_i32(c,0);

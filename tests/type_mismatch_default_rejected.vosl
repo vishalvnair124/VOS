@@ -1,0 +1,7 @@
+int value(var int number = "hi") {
+    return number;
+}
+
+int main() {
+    return 0;
+}

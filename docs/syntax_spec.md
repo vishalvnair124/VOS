@@ -63,6 +63,8 @@ var u64 addr = 0x400000;
 var usize size = 1024;
 ```
 
+Initializers, assignments, function arguments and defaults, table values, and return values are checked against their declared types. Integer literals may initialize integer types when the value fits; converting between integer variables or between unrelated types requires an explicit cast. Class instances may be used where a base class or implemented interface is expected, and `null` is allowed for strings and class references. Dynamic collections are intentionally untyped. Object arrays cannot be copied or reassigned, and instance field initializers are not supported; initialize instance fields in a constructor.
+
 ### 3.2 Constants (planned)
 
 ```vos
@@ -139,6 +141,8 @@ An import may also use a quoted file path, such as `import "lib/math.vosl" as m;
 13. Logical OR: `||`
 
 14. Assignment & compound assignment: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `<<=`, `>>=`
+
+Division or modulo by zero reports `Runtime error: division or modulo by zero` to standard error and exits with status 1. This applies to `/`, `%`, `/=`, and `%=`.
 
 > **Lexer/Parser Notes:**
 > - `|x|` (surrounding single vertical bars) denotes absolute value.
@@ -856,3 +860,132 @@ objdump -D -b binary -m i386:x86-64 --start-address=0x78 hello_vosl
 * Keep `boot/` in **pure C11**, zero external libraries (no LLVM, no C++).
 
 * Run `make test` after every compiler change and verify both stdout output (`Hello World from VOS Language!`) and the expected exit code (`42`).
+
+## 14. Stage 1 Implementation Addendum (2026-12-31)
+
+This addendum records the syntax accepted by the current `vosc_boot` implementation. It clarifies
+earlier roadmap examples without deleting or rewriting them. When an earlier section labels a
+feature planned, this section identifies whether that feature has since become available.
+
+### 14.1 Reserved Words and Their Current Status
+
+The lexer reserves the following words; they cannot be used as ordinary identifiers:
+
+| Status | Reserved words |
+|---|---|
+| Implemented declarations and types | `var`, `void`, `int`, `double`, `string`, `bool`, `u8`, `u16`, `u32`, `u64`, `usize` |
+| Implemented statements and control flow | `return`, `print`, `input`, `if`, `else`, `switch`, `case`, `default`, `while`, `do`, `for`, `in`, `break`, `continue` |
+| Implemented classes and data declarations | `class`, `interface`, `implements`, `struct`, `table`, `enum`, `public`, `private`, `protected`, `override`, `static`, `this`, `extends`, `super`, `new` |
+| Implemented values and operators | `true`, `false`, `null`, `xor` |
+| Implemented native module imports | `import`, `from`, `as` |
+| Recognized but incomplete | `const`, `try`, `catch`, `finally`, `throw`, `throws` |
+
+`const` is accepted as a variable-declaration introducer, but currently has the same mutable
+assignment behavior as `var`; it does not make a value immutable. `static` applies to class
+fields and methods. Native `import` and `from` statements load `.vosl` modules and functions;
+they do not load Java, Python, C, or other foreign-language packages.
+
+The exception words are reserved, but Stage 1 has no exception runtime: `try` is treated as an
+unsupported construct, `catch` and `finally` do not form working clauses, `throw` has no
+implemented exception behavior, and a `throws` annotation is ignored by the parser. Do not use
+these words to implement error handling. The `@` character is punctuation, not a keyword;
+decorators such as `@packed` and `@ffi` are not implemented.
+
+Names such as `matrix`, `list`, `tuple`, `map`, `set`, `stack`, `queue`, `circular_queue`,
+`cqueue`, `vring`, `ring`, `linked_list`, and `circular_linked_list` are contextual type or
+constructor names, not reserved words.
+
+### 14.2 Lexical Forms Available Now
+
+Both `//` line comments and non-nested `/* ... */` block comments are accepted. String escapes
+include `\n`, `\t`, `\\`, and `\"`; other escaped characters are retained without the backslash.
+Integer literals may be decimal, hexadecimal (`0x`), or binary (`0b`). A decimal point followed
+by decimal digits forms a `double` literal; exponent notation is not implemented. `true`,
+`false`, and `null` are implemented literals.
+
+### 14.3 Supported Declaration and Expression Shapes
+
+```vos
+var inferred = 12;
+var int count = 12;
+const string label = "mutable despite const";
+
+int add(var int left, var int right = 0) {
+    return left + right;
+}
+
+enum Direction { North, East = 4, South }
+
+table User {
+    name: string,
+    age: int
+}
+
+import math as m;
+from "lib/helpers.vosl" import add as sum;
+
+var matrix<int> cells = [[1, 2], [3, 4]];
+var matrix<int> empty = new matrix<int>(2, 2);
+
+class Item {}
+var Item items = new Item[4]();
+
+var list values = new list();
+values.append(12);
+```
+
+Functions have an explicit return type. Parameters may use `var` and may omit a type; defaults
+must be trailing. `void` is valid as a function return type, not as a variable or field type.
+The supported `.vosl` imports are declared at module scope, use dotted module names or quoted
+paths, and may select top-level functions with `from`. Imports are resolved relative to the
+importing file and loaded once. They do not import classes or foreign runtimes.
+
+The `matrix<T>` element type is supported for matrix declarations, literals, and constructors.
+It is the only implemented generic form. The built-in dynamic collection handles are created
+with `new list(...)`, `new tuple(...)`, `new map(...)`, `new set(...)`, `new stack(...)`,
+`new queue(...)`, `new circular_queue(...)` (also `new cqueue(...)`), `new vring(...)`,
+`new ring(...)`, `new linked_list(...)`, or `new circular_linked_list(...)`. These collection
+handles are untyped; forms such as `list<int>` are not implemented.
+
+Object arrays use a class element type and the initializer `new ClassName[length]()`. They can
+be indexed and resized, but cannot be copied, reassigned, or passed as function arguments.
+Array values are not a general expression type. In particular, one-dimensional literals such
+as `[1, 2, 3]`, tuple literals such as `(1, "text")`, and map/set literals such as
+`{ name: "text" }` are not supported by the current parser. Square-bracket matrix literals
+must be rectangular and appear in a typed `matrix<T>` declaration.
+
+Class syntax supports one base class, multiple implemented interfaces, and `super` calls.
+Interfaces may extend multiple interfaces. Class members default to `private`; supported
+modifiers include `public`, `protected`, `private`, `static`, and method `override`. A
+constructor may call `super(arguments);` as its first statement. Class instance fields cannot
+have initializers; assign them in a constructor. Top-level and nested structs are supported
+for inline fields, but structs do not have methods or inheritance.
+
+### 14.4 Implemented Type Checks and Limits
+
+The compiler checks declared types at initializers, assignments, function arguments and
+defaults, return values, static fields, table columns, conditions, and supported operators.
+Incompatible values and unknown or invalid declared types are compile-time errors. Integer
+variables of different integer types require explicit casts; integer literals may be used
+where their value fits the destination type. Class-to-base/interface assignment and `null` for
+class references or strings are supported. Enums are compatible with their own declared type.
+Collections intentionally remain dynamically typed.
+
+Conditions accept `bool` or integer values; strings, classes, and doubles are not truthy
+conditions. Scalar `double` literals and conversions are supported, but scalar double
+arithmetic, comparisons, and printing are not implemented. Typed `matrix<double>` operations
+are supported separately. `string(value)` is a print-only formatting conversion; it does not
+create a storable string from another type. Explicit integer casts keep the low bits for `u8`,
+`u16`, and `u32`.
+
+Division or modulo by zero in `/`, `%`, `/=`, or `%=` prints
+`Runtime error: division or modulo by zero` to standard error and exits with status 1.
+
+### 14.5 Syntax Still Planned or Unsupported in Stage 1
+
+The current compiler does not implement foreign-language imports or same-process Java/Python
+interop; `@ffi`; pointer declarations, address-of/dereference behavior, or hardware memory
+regions; packed structs; generic dynamic collections; exception handling; one-dimensional
+array, tuple, map, or set literals; instance field initializers; stored string conversions;
+scalar double arithmetic/comparisons/printing; or freestanding/kernel output. Examples for
+these features in earlier roadmap sections are design sketches, not accepted Stage 1 programs.

@@ -1,0 +1,7 @@
+class Settings {
+    public static int limit = "high";
+}
+
+int main() {
+    return 0;
+}

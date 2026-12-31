@@ -1,0 +1,4 @@
+int main() {
+    var list values = new tuple(1, 2);
+    return 0;
+}

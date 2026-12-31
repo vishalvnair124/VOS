@@ -1,0 +1,4 @@
+int main() {
+    var bool active = 1;
+    return 0;
+}

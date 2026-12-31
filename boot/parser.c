@@ -282,9 +282,13 @@ static Stmt *parse_stmt(Arena*a,Lexer*l) {
                 fprintf(stderr,"line %zu: expected 'in' or C-style for declaration\n",look.line);exit(1);
             }
             if(l->cur.kind==TOK_VAR)lex_next(l);
-            if(type_start(l->cur.kind)&&l->cur.kind!=TOK_IDENT)lex_next(l);
+            Token loop_type={0};
+            if(type_start(l->cur.kind)&&l->cur.kind!=TOK_IDENT){
+                loop_type=l->cur;lex_next(l);
+            }
             Token varname=expect(l,TOK_IDENT,"loop variable");
             Stmt*s=stmt_new(a,STMT_FOR_C);s->name=varname;
+            s->type=loop_type.start?loop_type:(Token){.kind=TOK_INT_TYPE,.start="int",.len=3,.line=varname.line};
             if(l->cur.kind==TOK_EQ){lex_next(l);s->expr=parse_expr(a,l);}
             expect(l,TOK_SEMI,"';'");s->expr2=parse_expr(a,l);expect(l,TOK_SEMI,"';'");
             if(l->cur.kind==TOK_IDENT){

@@ -245,3 +245,51 @@ Validation: <commands/tests run>
 | 2026-12-20 | Compiler module split (current working change) | Split the large bootstrap source into arena, lexer, parser, semantic-resolution, and emitter modules. Added a shared header and updated the build. The existing test suite passed after the split. |
 
 For future milestones, use the actual commit date/hash when committed. For work not yet committed, label it as a working change and do not imply it is in repository history.
+
+## 12. Stage 1 Language Conformance Addendum (2026-12-31)
+
+The syntax reference now has an implementation addendum documenting the current Stage 1
+language rather than the full long-term design. It is appended intentionally: earlier material
+is retained, while the new addendum clarifies examples and status that have changed or were
+previously described too broadly.
+
+### Current keyword and syntax clarifications
+
+- `table` is a reserved word and table schemas are implemented. Block comments, hexadecimal
+  and binary integer literals, booleans, `null`, enums, matrices, and native `.vosl` function
+  imports are also implemented.
+- `import`, `from`, and `as` are not stubs for local `.vosl` modules. They support module
+  aliases and selected top-level function imports. Foreign package imports (`py`, `java`,
+  `c`, and others) and type/class imports are not implemented.
+- `const` is lexed and parsed as a variable declaration but does not enforce immutability.
+  `try`, `catch`, `finally`, `throw`, and `throws` are reserved words without functional
+  exception handling. `@packed` and `@ffi` are not implemented decorators.
+- `matrix<T>` is the only supported generic type syntax. Collections such as `list`, `map`,
+  `set`, `stack`, and `queue` are dynamic untyped handles; generic collection declarations
+  and the one-dimensional, tuple, map, and set literals shown in earlier examples are not
+  accepted Stage 1 syntax.
+- Object arrays are created with `new ClassName[length]()` and support indexing/resizing.
+  They cannot be copied, reassigned, or passed as function arguments. Instance-field
+  initializers are rejected and should be replaced with constructor assignments.
+- Type mismatches at the principal value boundaries are diagnosed at compile time. Numeric
+  integer literals must fit their declared target; integer variables of different types need
+  explicit casts. Scalar double arithmetic, comparisons, and printing are unsupported, while
+  typed `matrix<double>` operations are supported.
+- Division and modulo by zero in `/`, `%`, `/=`, and `%=` report a runtime error to standard
+  error and exit with status 1.
+
+The exact reserved-word inventory, declaration examples, and unsupported-feature list are in
+the appended Stage 1 implementation addendum of `docs/syntax_spec.md`. Treat that addendum as
+the current conformance reference when older design examples conflict with the compiler.
+
+### Type-safety milestone
+
+The Stage 1 compiler now rejects incompatible initializers, assignments, arguments, defaults,
+returns, static field initializers, table values, and invalid operator/condition types. It
+also rejects unknown or invalid local types, incompatible integer widths/ranges, mismatched
+matrix element types, array reassignment, unsupported scalar double arithmetic, and
+unsupported instance-field initializers. Matching regression cases are in `tests/`; run
+`make test` from the WSL/Linux repository root to validate compiler behavior.
+
+This documentation and type-safety work is a working change until committed; do not add a
+commit hash or describe it as committed history until one exists.

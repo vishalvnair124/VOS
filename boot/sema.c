@@ -39,7 +39,11 @@ Struct *struct_find_decl(Program*p,Class*owner,Token name) {
 static size_t layout_struct(Program*,Struct*,unsigned);
 static size_t field_type_size(Program*p,Class*owner,Field*f,unsigned depth) {
     if(!f->type.start)return 8;
+    if(f->type.kind==TOK_VOID){
+        fprintf(stderr,"line %zu: fields cannot have type 'void'\n",f->type.line);exit(1);
+    }
     if(class_find_decl(p,f->type))return 8;
+    for(EnumDecl*e=p->enums;e;e=e->next)if(same_token(e->name,f->type))return 8;
     f->struct_type=struct_find_decl(p,owner,f->type);
     if(f->struct_type)return layout_struct(p,f->struct_type,depth+1);
     if(f->type.kind==TOK_IDENT){

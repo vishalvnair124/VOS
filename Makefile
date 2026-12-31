@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra
-TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_switch_vosl operators_control_vosl classes_arrays_vosl inheritance_overloads_vosl inheritance_hierarchical_multilevel_vosl inheritance_interfaces_vosl matrices_tables_vosl input_vosl input_statement_vosl input_auto_vosl dynamic_input_arithmetic_vosl interpolation_conversion_vosl static_feature_vosl dynamic_collections_vosl enums_vosl modules_import_vosl
+TEST_BINS = hello_vosl core_features_vosl smoke_abs_vosl smoke_power_vosl smoke_switch_vosl operators_control_vosl classes_arrays_vosl inheritance_overloads_vosl inheritance_hierarchical_multilevel_vosl inheritance_interfaces_vosl matrices_tables_vosl input_vosl input_statement_vosl input_auto_vosl dynamic_input_arithmetic_vosl interpolation_conversion_vosl static_feature_vosl dynamic_collections_vosl enums_vosl modules_import_vosl division_by_zero_vosl type_compatibility_vosl
 
 .PHONY: boot test clean
 
@@ -23,6 +23,14 @@ test: boot
 		test "$$code" -ne 0; \
 		printf '%s: rejected as expected\n' "$$source"; \
 		printf '%s\n' "$$diagnostic" | grep -q "$$expected"; \
+	}; \
+	run_runtime_error() { \
+		source="$$1"; binary="$$2"; input="$$3"; expected="$$4"; \
+		./boot/vosc_boot "$$source" -o "$$binary"; \
+		set +e; output=$$(printf '%s\n' "$$input" | "./$$binary" 2>&1); code=$$?; set -e; \
+		test "$$code" -eq 1; \
+		test "$$output" = "$$expected"; \
+		printf '%s: runtime error reported as expected\n' "$$source ($$input)"; \
 	}; \
 	run_test tests/hello.vosl hello_vosl 42 'Hello World from VOS Language!'; \
 	run_test tests/core_features.vosl core_features_vosl 8 'switch eight\ncore features'; \
@@ -66,6 +74,11 @@ test: boot
 	run_test tests/dynamic_collections.vosl dynamic_collections_vosl 42 'dynamic collections pass\n'; \
 	run_test tests/enums.vosl enums_vosl 42 'enum pass'; \
 	run_test tests/modules_import.vosl modules_import_vosl 42 ''; \
+	run_test tests/type_compatibility.vosl type_compatibility_vosl 42 ''; \
+	run_runtime_error tests/division_by_zero.vosl division_by_zero_vosl 0 'Runtime error: division or modulo by zero'; \
+	run_runtime_error tests/division_by_zero.vosl division_by_zero_vosl 1 'Runtime error: division or modulo by zero'; \
+	run_runtime_error tests/division_by_zero.vosl division_by_zero_vosl 2 'Runtime error: division or modulo by zero'; \
+	run_runtime_error tests/division_by_zero.vosl division_by_zero_vosl 3 'Runtime error: division or modulo by zero'; \
 	run_reject tests/private_access_rejected.vosl "field 'hidden' is not accessible"; \
 	run_reject tests/private_method_rejected.vosl "method 'hidden' is not accessible"; \
 	run_reject tests/protected_method_rejected.vosl "method 'hidden' is not accessible"; \
@@ -76,7 +89,31 @@ test: boot
 	run_reject tests/interface_missing_method_rejected.vosl "must provide public method"; \
 	run_reject tests/enum_unknown_member_rejected.vosl "has no member"; \
 	run_reject tests/module_unimported_symbol_rejected.vosl "no matching function overload"; \
-	run_reject tests/module_missing_symbol_rejected.vosl "has no function"
+	run_reject tests/module_missing_symbol_rejected.vosl "has no function"; \
+	run_reject tests/type_mismatch_initializer_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_assignment_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_field_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_return_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_default_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_argument_rejected.vosl "no matching function overload"; \
+	run_reject tests/type_mismatch_static_field_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_table_rejected.vosl "type does not match column"; \
+	run_reject tests/type_mismatch_bool_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_double_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_string_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_unsigned_rejected.vosl "type mismatch"; \
+	run_reject tests/integer_range_rejected.vosl "type mismatch"; \
+	run_reject tests/integer_width_mismatch_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_class_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_enum_rejected.vosl "type mismatch"; \
+	run_reject tests/type_mismatch_collection_rejected.vosl "type mismatch"; \
+	run_reject tests/matrix_element_mismatch_rejected.vosl "matrix assignment requires matching element types"; \
+	run_reject tests/array_reassignment_rejected.vosl "array reassignment is not supported"; \
+	run_reject tests/unknown_type_rejected.vosl "unknown variable type"; \
+	run_reject tests/invalid_string_arithmetic_rejected.vosl "operator does not support operand types"; \
+	run_reject tests/invalid_string_condition_rejected.vosl "condition must be boolean or integer"; \
+	run_reject tests/unsupported_double_arithmetic_rejected.vosl "scalar double arithmetic is not supported"; \
+	run_reject tests/instance_field_initializer_rejected.vosl "instance field initializers are not supported"
 
 clean:
 	rm -f boot/vosc_boot $(TEST_BINS)
