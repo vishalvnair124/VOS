@@ -242,7 +242,19 @@ Validation: <commands/tests run>
 | 2026-12-19 | Stage 1 bootstrap and tests (`fbf0db6`) | Added the first C bootstrap compiler, syntax notes, and runnable/negative `.vos` tests. The compiler initially lived in `boot/main.c`, keeping the first implementation easy to build. |
 | 2026-12-20 | Language extension rename (`cedf1db`) | Renamed source examples and related references from `.vos` to `.vosl`, establishing the current source-file extension. |
 | 2026-12-20 | Documentation revision (`163cb08`) | Updated the README to explain the language vision and distinguish implemented features from planned targets. |
-| 2026-12-20 | Compiler module split (current working change) | Split the large bootstrap source into arena, lexer, parser, semantic-resolution, and emitter modules. Added a shared header and updated the build. The existing test suite passed after the split. |
+| 2026-12-20 | Test suite verification (`c83b5a6`) | Verified the existing compiler and language test suite against the current Stage 1 implementation. |
+| 2026-12-21 | Bootstrapped x64 compiler (`d736aee`) | Split the bootstrap implementation into `arena.c`, `lexer.c`, `parser.c`, `sema.c`, `emit_x64.c`, and `vosc_boot` CLI code. Added the shared `vosl.h` interface and updated the build and developer documentation. |
+| 2026-12-21 | Compiler benchmark follow-up (`b16403f`) | Updated the compiler benchmark fixture and its build integration without changing the language syntax. |
+| 2026-12-22 | Static feature support (`d73e0c5`) | Added static fields and static methods, including a negative test that rejects instance access to static fields. |
+| 2026-12-23 | Developer documentation update (`1476a61`) | Expanded the developer guide with build, debugging, testing, and milestone-recording guidance. |
+| 2026-12-24 | Inheritance and interface expansion (`44c412a`) | Added hierarchical and multilevel inheritance coverage, interface inheritance and implementation checks, and related negative tests. |
+| 2026-12-25 | Regression-test expansion (`7af863b`) | Reworked and expanded hierarchical-inheritance and interface tests so they remained readable and covered missing implementations. |
+| 2026-12-26 | Dynamic collection support (`90d7bbc`) | Added bootstrap dynamic `list`, `tuple`, `map`, `set`, `stack`, `queue`, `ring`, and linked-list collections, with constructor, index, and method tests. |
+| 2026-12-27 | Enum support (`297209f`) | Added integer-valued enum declarations and `Enum.Member` references, plus unknown-member rejection coverage. |
+| 2026-12-28 | `.vosl` module imports (`e231922`) | Implemented module-qualified calls and selected top-level function imports with aliases. Added missing-symbol and unimported-symbol rejection tests. |
+| 2026-12-29 | Matrices and tables (`748040b`) | Implemented typed two-dimensional matrices and table schemas with rows and named typed columns, plus matrix/table examples and build integration. |
+| 2026-12-30 | Project direction update (`f929144`) | Updated the README to clarify the intended full-spectrum language direction and the scope of the Stage 1 bootstrap. |
+| 2026-12-31 | Stage 1 type-safety and bug fixes (`61b1693`) | Expanded compile-time type and boundary checks, division-by-zero runtime diagnostics, and negative-regression coverage. Appended the implementation conformance addendum to the syntax and developer documentation. |
 
 For future milestones, use the actual commit date/hash when committed. For work not yet committed, label it as a working change and do not imply it is in repository history.
 
@@ -291,5 +303,5 @@ matrix element types, array reassignment, unsupported scalar double arithmetic, 
 unsupported instance-field initializers. Matching regression cases are in `tests/`; run
 `make test` from the WSL/Linux repository root to validate compiler behavior.
 
-This documentation and type-safety work is a working change until committed; do not add a
-commit hash or describe it as committed history until one exists.
+This documentation and type-safety work was committed in `61b1693`; subsequent history entries
+should use the actual commit hash and date.
